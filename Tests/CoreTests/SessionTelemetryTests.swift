@@ -31,6 +31,7 @@ import Testing
         first.keyframesApplied = 1
         first.videoFramesApplied = 90
         first.videoDecodeFailures = 3
+        first.videoResyncDrops = 2
         first.videoDecoderStalls = 1
         first.videoSyncRequests = 1
         let line = first.intervalFields(since: ViewerStats(), seconds: 5)
@@ -38,6 +39,7 @@ import Testing
         #expect(line.contains("keyframes=1"))
         #expect(line.contains("video_frames=90"))
         #expect(line.contains("video_decode_failures=3"))
+        #expect(line.contains("video_resync_drops=2"))
         #expect(line.contains("video_decoder_stalls=1"))
         #expect(line.contains("video_sync_requests=1"))
     }

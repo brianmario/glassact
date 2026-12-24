@@ -949,6 +949,7 @@ public final class VTRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendabl
         originY = y
     }
     private var awaitingSync = false
+    package var isAwaitingSync: Bool { awaitingSync }
     /// AV1: the session outputs at the region's size (see `LiveVTDecodeBackend`).
     private var scalesToRegion = false
 

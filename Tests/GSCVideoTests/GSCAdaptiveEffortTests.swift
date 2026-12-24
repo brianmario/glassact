@@ -61,10 +61,17 @@ import Testing
         #expect(hiRes.tier == 2)
         #expect(hiRes.maxPendingFrames == 2)
 
-        // If `interWorkMS >= 45 ms` in Tier 2, `maxPendingFrames` clamps to 1 to avoid queueing slow frames.
-        var slowTier2 = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 3682 * 2380)
-        slowTier2.observeInter(milliseconds: 50.0, codedShare: 0.50, encodedAtTier: 2, now: 1.0)
-        #expect(slowTier2.maxPendingFrames == 1)
+        // Tier 2 keeps `maxPendingFrames == 2` across `50..80 ms` PIP video frames (`< 85 ms`
+        // `tier2SinglePendingFrameMS`) so GPU+tokenize overlaps CPU rANS without serializing
+        // subsequent scrolling to 1 slot, and clamps to `1` once `interWorkMS >= 85 ms`.
+        var pipTier2 = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 2560 * 1440)
+        pipTier2.observeInter(milliseconds: 55.0, codedShare: 0.25, encodedAtTier: 2, now: 1.0)
+        pipTier2.observeInter(milliseconds: 78.0, codedShare: 0.25, encodedAtTier: 2, now: 1.08)
+        #expect(pipTier2.maxPendingFrames == 2, "50..80 ms PIP frames must preserve 2-slot GPU/rANS overlap")
+
+        var slowTier2 = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 2560 * 1440)
+        slowTier2.observeInter(milliseconds: 90.0, codedShare: 0.50, encodedAtTier: 2, now: 1.0)
+        #expect(slowTier2.maxPendingFrames == 1, "interWorkMS >= 85 ms clamps Tier-2 maxPendingFrames to 1")
 
         // < 1920×1080 on base Apple7 (e.g. 1440×900) starts in Tier 1, can step up to Tier 2,
         // and recovers at most back to floorTier == 1 (never Tier 0).
@@ -868,36 +875,53 @@ import Testing
     }
 
     @Test func baseApple7RollingOverloadLatchAndDirectHardwareHEVCRoutingAboveThreeMegapixels() {
-        // 1. Base Apple7 (`floorTier == 2`) rolling 3-of-5 >= 45 ms (>= 8% changed share) latch:
-        var m1 = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 1920 * 1080)
+        // 1. Base Apple7 (`floorTier == 2`) rolling 3-of-5 >= 65 ms (>= 8% changed share) continuous-motion
+        //    latch, with discrete 1 Hz tab-switch exemption (`idleBeforeFrame > 400 ms`):
+        var m1 = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 2560 * 1440)
         #expect(m1.floorTier == 2 && m1.tier == 2)
         // < 8% caret/UI updates are ignored even if slow.
         for i in 0..<6 {
-            m1.observeInter(milliseconds: 65.0, codedShare: 0.05, encodedAtTier: 0, now: Double(i) * 0.05)
+            m1.observeInter(milliseconds: 80.0, codedShare: 0.05, encodedAtTier: 0, now: Double(i) * 0.05)
         }
         #expect(!m1.isComputeOverloaded && m1.interWorkMS == 0)
 
-        // Interleaved 3-of-5 >= 45 ms frames at 12% changed share (`>= 8%`, `< 20%`) latch overload on M1.
-        let m1Times = [52.0, 38.0, 54.0, 36.0, 56.0]
+        // Discrete 1 Hz full-screen tab/slide switches (`78 ms` spaced `1.0 s` apart -> `~0.92 s` idle)
+        // must NOT accumulate a continuous-motion overload latch on base Apple7!
+        for step in 0..<8 {
+            m1.observeInter(milliseconds: 78.0, codedShare: 1.0, encodedAtTier: 2, now: 1.0 + Double(step) * 1.0)
+            #expect(!m1.isComputeOverloaded, "1 Hz discrete tab flips must never latch continuous overload")
+            #expect(m1.maxPendingFrames == 2)
+        }
+
+        // Interleaved 3-of-5 >= 65 ms continuous frames (`dt = 80 ms`) at 12% changed share (`>= 8%`, `< 20%`)
+        // latch overload on M1, and back-to-back ultra-slow frames (`750 ms` every `0.75 s`, `0 s` idle) also latch.
+        let m1Times = [72.0, 52.0, 74.0, 50.0, 76.0]
         for (idx, ms) in m1Times.enumerated() {
-            m1.observeInter(milliseconds: ms, codedShare: 0.12, encodedAtTier: 2, now: 1.0 + Double(idx) * 0.05)
+            m1.observeInter(milliseconds: ms, codedShare: 0.12, encodedAtTier: 2, now: 10.0 + Double(idx) * 0.08)
             if idx < 4 {
                 #expect(!m1.isComputeOverloaded)
             }
         }
-        #expect(m1.isComputeOverloaded, "rolling 3-of-5 >= 45 ms at >= 8% share must latch overload on base Apple7")
+        #expect(m1.isComputeOverloaded, "rolling 3-of-5 >= 65 ms continuous motion at >= 8% share must latch overload on base Apple7")
 
-        // On `floorTier == 0` GPUs (even while temporarily in Tier 2), 12% updates and 52 ms frames never latch!
+        var backToBackSlow = GSCAdaptiveEffortPolicy(isBaseApple7: true, pixels: 2560 * 1440)
+        for step in 0..<3 {
+            backToBackSlow.observeInter(milliseconds: 750.0, codedShare: 1.0, encodedAtTier: 2, now: 1.0 + Double(step) * 0.75)
+        }
+        #expect(backToBackSlow.isComputeOverloaded, "back-to-back 750 ms continuous frames have 0 s idle gap and must latch")
+
+        // On `floorTier == 0` GPUs (even while temporarily in Tier 2), 12% updates and 72 ms frames never latch!
         var fastGPU = GSCAdaptiveEffortPolicy(isBaseApple7: false, pixels: 3682 * 2380)
         fastGPU.observeKey(milliseconds: 450.0, superblocks64: 2204, now: 0.5)
         #expect(fastGPU.tier == 2)
         for (idx, ms) in m1Times.enumerated() {
-            fastGPU.observeInter(milliseconds: ms, codedShare: 0.12, encodedAtTier: 2, now: 1.0 + Double(idx) * 0.05)
+            fastGPU.observeInter(milliseconds: ms, codedShare: 0.12, encodedAtTier: 2, now: 1.0 + Double(idx) * 0.08)
         }
         #expect(!fastGPU.isComputeOverloaded)
 
-        // 2. HostEngine `hostIsBaseApple7GPU` runs `GSC4` up through 5K (`< 16.0 MP`, e.g. `2560×1440`
-        //    and `3682×2380`), while routing above-5K (`>= 16.0 MP`, e.g. `5120×3200`) or working-set-refused
+        // 2. HostEngine `hostIsBaseApple7GPU` runs `GSC4` below `4.50 MP` (`baseApple7HEVCPreferredPixels == 4_500_000`,
+        //    e.g. `1080p`, 24" iMac `2240×1260`, `2560×1440` `3.69 MP`, 13" MacBook `2560×1600` `4.10 MP`),
+        //    while routing `>= 4.50 MP` (`4K` `3840×2160`, `3682×2380` `8.76 MP`, `5K`) or working-set-refused
         //    grids directly to hardware HEVC:
         final class StubEncoder: VideoRegionEncoder {
             let codecID: UInt8
@@ -960,6 +984,11 @@ import Testing
             ).encoded()),
             nowUS: 2_000
         )
+        #expect(HostEngine.baseApple7HEVCPreferredPixels == 4_500_000)
+        #expect(retinaM1.wantsGSC4Prewarm(width: 2560, height: 1440))
+        #expect(retinaM1.wantsGSC4Prewarm(width: 2560, height: 1600))
+        #expect(!retinaM1.wantsGSC4Prewarm(width: 3840, height: 2160))
+        #expect(!retinaM1.wantsGSC4Prewarm(width: 3682, height: 2380))
         #expect(!retinaM1.prefersHardwareHEVCForBaseApple7)
         #expect(retinaM1.allowedVideoCodecs.first == VideoCodec.gsc4)
         #expect(!retinaM1.canFormTandem(w: 2560, h: 1440, r0: 0, r1: 21),
@@ -1004,11 +1033,22 @@ import Testing
         wsRefusedM1.tick(nowUS: 1_050_000)
         #expect(wsRefusedM1.activeVideoCodec == VideoCodec.hevc,
                 "working-set-refused base Apple7 must stay on hardware HEVC across 1 Hz upgrade ticks")
+        // Working-set refusal (`gsc4StepDownAtUS == 0`) must NEVER retry GSC4 even after > 60 s cooldown:
+        wsRefusedM1.dissolveRegion(nowUS: 70_000_000)
+        for step in 0..<5 {
+            let t = UInt64(70_200_000 + step * 16_667)
+            let qhdChurn = [UInt8](repeating: UInt8(0x20 + step * 17), count: 2560 * 1440 * 4)
+            qhdChurn.withUnsafeBytes {
+                wsRefusedM1.encodeTick(frame: $0, bytesPerRow: 2560 * 4, dirtyRects: nil, captureTimestampUS: t, nowUS: t)
+            }
+        }
+        #expect(wsRefusedM1.gsc4UnavailableForCurrentGrid && wsRefusedM1.activeVideoCodec == VideoCodec.hevc)
+        #expect(wsRefusedCodecs == [VideoCodec.gsc4, VideoCodec.hevc, VideoCodec.hevc])
 
-        // 2c. Above 5K (`5120×3200` = 16,384,000 px >= `baseApple7HEVCPreferredPixels`) routes directly to HEVC:
+        // 2c. `>= 4.50 MP` (`3682×2380` = 8,763,160 px >= `baseApple7HEVCPreferredPixels`) routes directly to HEVC:
         var createdCodecs: [UInt8] = []
         let hiResM1 = HostEngine(
-            width: 5120, height: 3200, transport: NullTransport(),
+            width: 3682, height: 2380, transport: NullTransport(),
             videoEncoderFactory: { codec in
                 createdCodecs.append(codec)
                 return StubEncoder(codecID: codec)
@@ -1032,15 +1072,15 @@ import Testing
         )
         #expect(hiResM1.prefersHardwareHEVCForBaseApple7)
         #expect(hiResM1.allowedVideoCodecs.first == VideoCodec.hevc)
-        #expect(!hiResM1.canFormTandem(w: 5120, h: 3200, r0: 0, r1: 49),
+        #expect(!hiResM1.canFormTandem(w: 3682, h: 2380, r0: 0, r1: 37),
                 "base Apple7 must suppress 2-region tandem so GPU stays free")
 
-        let hiFrame = [UInt8](repeating: 0x5A, count: 5120 * 3200 * 4)
+        let hiFrame = [UInt8](repeating: 0x5A, count: 3682 * 2380 * 4)
         hiFrame.withUnsafeBytes {
-            hiResM1.encodeTick(frame: $0, bytesPerRow: 5120 * 4, dirtyRects: nil, captureTimestampUS: 10_000, nowUS: 10_000)
+            hiResM1.encodeTick(frame: $0, bytesPerRow: 3682 * 4, dirtyRects: nil, captureTimestampUS: 10_000, nowUS: 10_000)
         }
         #expect(hiResM1.activeVideoRegionCount == 1 && hiResM1.activeVideoCodec == VideoCodec.hevc)
-        #expect(createdCodecs == [VideoCodec.hevc], "base Apple7 >= 16.0 MP must start directly on HEVC without spinning up GSC4")
+        #expect(createdCodecs == [VideoCodec.hevc], "base Apple7 >= 4.50 MP must start directly on HEVC without spinning up GSC4")
 
         // 1 Hz ticks must NOT upgrade HEVC -> GSC4 while prefersHardwareHEVCForBaseApple7 holds.
         hiResM1.tick(nowUS: 1_050_000)
@@ -1051,16 +1091,17 @@ import Testing
         hiResM1.videoRate.clampToMeasuredDrain(bytesPerSecond: 120_000, nowUS: 1_100_000)
         #expect(!hiResM1.prefersHardwareHEVCForBaseApple7)
         #expect(hiResM1.allowedVideoCodecs.first == VideoCodec.gsc4)
-        let hiFrame2 = [UInt8](repeating: 0x6B, count: 5120 * 3200 * 4)
+        let hiFrame2 = [UInt8](repeating: 0x6B, count: 3682 * 2380 * 4)
         hiFrame2.withUnsafeBytes {
-            hiResM1.encodeTick(frame: $0, bytesPerRow: 5120 * 4, dirtyRects: nil, captureTimestampUS: 1_200_000, nowUS: 1_200_000)
+            hiResM1.encodeTick(frame: $0, bytesPerRow: 3682 * 4, dirtyRects: nil, captureTimestampUS: 1_200_000, nowUS: 1_200_000)
         }
         hiResM1.tick(nowUS: 2_150_000)
         #expect(hiResM1.activeVideoCodec == VideoCodec.hevc && createdCodecs == [VideoCodec.hevc],
                 "live base-Apple7 HEVC region must not switch to GSC4/AV1 on a transient mid-stream dip")
 
-        // 3. Below 3.0 MP (`512×320`) on base Apple7: starts on GSC4, steps down directly to HEVC
-        //    (ahead of AV1) on overload, and suppresses the 60 s GSC4 retry cooldown!
+        // 3. Below 4.50 MP (`512×320`) on base Apple7: starts on GSC4, steps down directly to HEVC
+        //    (ahead of AV1) on overload, holds HEVC during the 60 s cooldown, and retries GSC4 on
+        //    a newly formed region once the 60 s cooldown expires!
         final class AcceptStubDecoder: VideoRegionDecoder {
             private var w = 0, h = 0
             private var px: [UInt8] = []
@@ -1129,7 +1170,25 @@ import Testing
                 "overloaded base Apple7 < 3.0 MP GSC4 must step down directly to hardware HEVC ahead of AV1")
         #expect(sub3MM1.gsc4UnavailableForCurrentGrid)
 
-        // Dissolve and re-form after 66 s (> 60 s cooldown): base Apple7 must NOT retry GSC4!
+        // Dissolve and re-form at 30 s (< 60 s cooldown): base Apple7 must stay on HEVC during cooldown.
+        subLink.advance(toUS: 30_000_000)
+        sub3MM1.dissolveRegion(nowUS: 30_000_000)
+        for step in 0..<5 {
+            let pic = nextNoiseFrame()
+            let t = UInt64(30_200_000 + step * 16_667)
+            subLink.advance(toUS: t)
+            pic.withUnsafeBytes {
+                sub3MM1.encodeTick(frame: $0, bytesPerRow: 512 * 4, dirtyRects: nil, captureTimestampUS: t, nowUS: t)
+            }
+            subLink.advance(toUS: t + 5_000)
+            subViewer.tick(nowUS: subLink.nowUS)
+            sub3MM1.tick(nowUS: subLink.nowUS)
+        }
+        #expect(sub3MM1.gsc4UnavailableForCurrentGrid)
+        #expect(sub3MM1.activeVideoCodec == VideoCodec.hevc,
+                "base Apple7 < 4.50 MP must stay on HEVC before the 60 s cooldown expires")
+
+        // Dissolve and re-form after 66 s (> 60 s cooldown): < 4.50 MP base Apple7 retries GSC4!
         subLink.advance(toUS: 66_000_000)
         sub3MM1.dissolveRegion(nowUS: 66_000_000)
         for step in 0..<5 {
@@ -1143,9 +1202,9 @@ import Testing
             subViewer.tick(nowUS: subLink.nowUS)
             sub3MM1.tick(nowUS: subLink.nowUS)
         }
-        #expect(sub3MM1.gsc4UnavailableForCurrentGrid)
-        #expect(sub3MM1.activeVideoCodec == VideoCodec.hevc,
-                "base Apple7 must keep gsc4UnavailableForCurrentGrid latched past 60 s cooldown")
+        #expect(!sub3MM1.gsc4UnavailableForCurrentGrid)
+        #expect(sub3MM1.activeVideoCodec == VideoCodec.gsc4,
+                "base Apple7 < 4.50 MP must recover GSC4 on the next region formation after 60 s cooldown")
 
         // 4. Non-ultra-thin (`800 kbps`, `< 1.5 Mbps` but `> 350 kbps`) base-Apple7 overload step-down
         //    still prefers hardware HEVC over GPU-compute AV1 once `gsc4UnavailableForCurrentGrid` latches,
@@ -1328,7 +1387,7 @@ struct GSCAdaptiveEffortMetalTests {
             }
         }
         #expect(encSeeded.isComputeOverloaded)
-        #expect(encSeeded.maxPendingFrames == 1, "interWorkMS >= 45 ms drops Tier-2 maxPendingFrames to 1")
+        #expect(encSeeded.maxPendingFrames == 1, "interWorkMS >= 85 ms drops Tier-2 maxPendingFrames to 1")
         queue.sync { encSeeded.stop() }
         let evictDeadline = DispatchTime.now() + .seconds(2)
         while DispatchTime.now() < evictDeadline, GSCRegionEncoder.hasPooledSession {

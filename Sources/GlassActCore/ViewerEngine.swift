@@ -45,6 +45,9 @@ public struct ViewerStats: Sendable {
     public var recordsRejectedNacked = 0
     /// Video frames a region decoder could not decode (see VideoRegionDecoder).
     public var videoDecodeFailures = 0
+    /// Non-sync video frames skipped while awaiting a sync frame after a stream
+    /// reset or prior decode failure (subset of `videoDecodeFailures`, §5).
+    public var videoResyncDrops = 0
     /// Video decoder silent stalls detected (decode timeout, dropped frame,
     /// `noErr` with no image, or tick-polled stall watchdog — §5).
     public var videoDecoderStalls = 0
@@ -138,6 +141,12 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Fired once per canvas configuration when `hasCurrentPicture` first transitions
     /// from `false` to `true` (first applied video frame, tile record, or keyframe).
     public var onFirstPictureAvailable: (() -> Void)?
+    /// Edge-triggered wakeup invoked on the engine's confining queue when `dirty`
+    /// transitions from empty to non-empty (`presentWakeArmed` `false -> true`),
+    /// re-armed on `drainDirtyTiles(into:)`. Nil on headless engines (`0` idle cost, `INV-7`/`INV-10`).
+    package var onPresentNeeded: (@Sendable () -> Void)?
+    package var onPresentNeededOwner: ObjectIdentifier?
+    private var presentWakeArmed = false
 
     /// Playback is opt-in. Headless engines have no device or audio offer.
     package var audioCapabilities: UInt32 = 0
@@ -797,6 +806,7 @@ public final class ViewerEngine: @unchecked Sendable {
         if deframer.isMalformed {
             enterFailed("malformed control stream")
         }
+        notifyPresentIfDirty()
     }
 
     private func enterFailed(_ reason: String) {
@@ -895,6 +905,7 @@ public final class ViewerEngine: @unchecked Sendable {
         if videoDeframer.isMalformed {
             enterFailed("malformed video stream")
         }
+        notifyPresentIfDirty()
     }
 
     /// The transport replaced or lost the video stream (see QUICTransport
@@ -959,6 +970,11 @@ public final class ViewerEngine: @unchecked Sendable {
         }
         if let nativeQueue, region < pendingDecodes.count,
            let decoder = video.nativeDecoder(region: region, generation: generation) {
+            if !sync && (decoder.isAwaitingSync || video.isAwaitingSync(region: region, generation: generation)) {
+                finishNative(nil, region: region, generation: generation, stamp: stamp, claims: claims,
+                             captureUS: captureUS, stalled: false, blockedByResync: true, nowUS: nowUS)
+                return
+            }
             let submitted = decoder.submitNative(data, sync: sync, nowUS: nowUS, callbackQueue: nativeQueue) {
                 [weak self] frame in
                 guard let self, state == .running, let pending = pendingDecodes[region], pending === decoder else { return }
@@ -967,6 +983,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 finishNative(frame, region: region, generation: generation, stamp: stamp, claims: claims,
                              captureUS: captureUS, stalled: decoder.lastDecodeStalled, nowUS: now)
                 drainVideo(nowUS: now)
+                notifyPresentIfDirty()
             }
             if submitted {
                 pendingDecodes[region] = decoder
@@ -995,7 +1012,8 @@ public final class ViewerEngine: @unchecked Sendable {
     }
 
     private func finishNative(_ frame: NativeVideoFrame?, region: Int, generation: UInt32, stamp: UInt32,
-                              claims: VideoClaims, captureUS: UInt64, stalled: Bool, nowUS: UInt64) {
+                              claims: VideoClaims, captureUS: UInt64, stalled: Bool,
+                              blockedByResync: Bool = false, nowUS: UInt64) {
         guard let grid else { return }
         if let frame, region < nativeFrames.count, let old = nativeFrames[region],
            (old.x != frame.x || old.y != frame.y || old.width != frame.width || old.height != frame.height) {
@@ -1016,7 +1034,8 @@ public final class ViewerEngine: @unchecked Sendable {
             }
         }
         let result = video.finishNative(region: region, generation: generation, stamp: stamp, claims: claims,
-                                        decoded: frame != nil, stalled: stalled, nowUS: nowUS, grid: grid,
+                                        decoded: frame != nil, stalled: stalled, blockedByResync: blockedByResync,
+                                        nowUS: nowUS, grid: grid,
                                         tileSeq: tileSeq, dirty: &dirty, overlaySeq: &overlaySeq, overlayOn: &overlayOn,
                                         overlayRegion: &overlayRegion)
         if result.blits > 0, region < nativeFrames.count {
@@ -1055,6 +1074,7 @@ public final class ViewerEngine: @unchecked Sendable {
         }
         if !result.decoded {
             stats.videoDecodeFailures += 1
+            if result.blockedByResync { stats.videoResyncDrops += 1 }
             if result.stalled { stats.videoDecoderStalls += 1 }
             if result.undecodableTooLong {
                 // Last resort: the sync frames asked for below never got
@@ -1110,6 +1130,7 @@ public final class ViewerEngine: @unchecked Sendable {
         overlayOn = ContiguousArray(repeating: false, count: g.count)
         overlayRegion = ContiguousArray(repeating: 0, count: g.count)
         dirty.reset(tileCount: g.count)
+        presentWakeArmed = false
         reassembler.reset(tileCount: g.count)
         scrollWrites = ContiguousArray(repeating: false, count: g.count)
         scrollSkipped.removeAll(keepingCapacity: true)
@@ -1337,6 +1358,7 @@ public final class ViewerEngine: @unchecked Sendable {
         if !ok {
             stats.malformedDatagrams += 1 // INV-6: reject atomically, never crash
         }
+        notifyPresentIfDirty()
     }
 
     /// ACK cadence (§3.5) + reassembly expiry + decoder silent-stall watchdog (§5).
@@ -1858,8 +1880,17 @@ public final class ViewerEngine: @unchecked Sendable {
                                 stride: (grid.width + tile - 1) / tile)
     }
 
+    @inline(__always)
+    private func notifyPresentIfDirty() {
+        if !presentWakeArmed, state == .running, dirty.count > 0, let onPresentNeeded {
+            presentWakeArmed = true
+            onPresentNeeded()
+        }
+    }
+
     /// Drains the dirty-tile set (present-side consumption).
     public func drainDirtyTiles(into out: inout [Int]) {
+        presentWakeArmed = false
         dirty.drain(into: &out)
     }
 }

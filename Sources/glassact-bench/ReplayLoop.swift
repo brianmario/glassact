@@ -420,6 +420,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
                           videoCodecPreference: hostCodecs,
                           videoAV1FromGlassAct: videoMode == "hybrid" || videoMode == "hybrid-hevc" || videoMode == "gsc4-hybrid-hevc",
                           colorMode: colorMode)
+    host.hostIsBaseApple7GPU = HostVideoEncoderSuite.detectBaseApple7GPU
     if opts.has("no-handoff") { host.overlayHandoff = false }
     if opts.has("no-codec-upgrade") { host.upgradesLiveRegions = false }
     if opts.has("no-tandem") { host.tandemEnabled = false }

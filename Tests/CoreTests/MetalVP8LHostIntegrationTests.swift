@@ -167,5 +167,52 @@ struct MetalVP8LHostIntegrationTests {
         #expect(h.settle(), "\(mode): active 899-tile Metal 10-bit burst failed to settle")
         #expect(h.canvasMatchesFrame(), "\(mode): Viewer canvas mismatch after active Metal 10-bit burst")
     }
+
+    /// Verifies `effectiveMetalWebpMinTiles` keeps the `768`-tile GPU DVFS gate on `12+` core Macs
+    /// (`hostIsBaseApple7GPU == false`) while lowering the offload threshold to `192` full 64×64
+    /// tiles on base `Apple7` (`hostIsBaseApple7GPU == true`) so `SendGovernor`-chunked `192–512`-tile
+    /// post-dissolve repaints offload VP8L to the M1 GPU with bit-exact decode parity.
+    @Test func baseApple7LowersMetalVP8LBatchThresholdForPostDissolveChunksWithoutAffectingFastMacs() {
+        let width = 1280, height = 832 // 20×13 = 260 full 64×64 tiles (>= 192, < 768)
+        func paint(_ frame: inout TestFrame, seedOffset: UInt8) {
+            frame.bytes.withUnsafeMutableBytes { raw in
+                let p = raw.bindMemory(to: UInt8.self)
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let o = (y * width + x) * 4
+                        let g = UInt8((x &* 3 &+ y &* 2 &+ Int(seedOffset)) & 0xFF)
+                        p[o] = UInt8((Int(g) * 3 / 5 + (y & 31)) & 0xFF)
+                        p[o + 1] = g
+                        p[o + 2] = UInt8((Int(g) * 4 / 5 + (x & 31)) & 0xFF)
+                        p[o + 3] = 0xFF
+                    }
+                }
+            }
+        }
+
+        // 1. Default Mac (`hostIsBaseApple7GPU == false`): 260 tiles (< 768) stays on CPU workers.
+        let fastMac = Harness(width: width, height: height, fastLink: true)
+        fastMac.host.coldStartKeyframes = false
+        #expect(fastMac.host.effectiveMetalWebpMinTiles == 768)
+        paint(&fastMac.frame, seedOffset: 7)
+        for i in 0..<fastMac.host.grid.count { fastMac.host.ledger.scheduleRepaint(i) }
+        fastMac.encodeFrame()
+        #expect(fastMac.settle())
+        #expect(fastMac.canvasMatchesFrame())
+        #expect(fastMac.host.stats.metalWebpBatches == 0, "12+ core Macs must keep 260-tile settles on CPU (< 768)")
+
+        // 2. Base Apple7 (`hostIsBaseApple7GPU == true`): 260 tiles (>= 192) offloads to Metal GPU VP8L.
+        let m1Mac = Harness(width: width, height: height, fastLink: true)
+        m1Mac.host.coldStartKeyframes = false
+        m1Mac.host.hostIsBaseApple7GPU = true
+        #expect(m1Mac.host.effectiveMetalWebpMinTiles == 192)
+        paint(&m1Mac.frame, seedOffset: 7)
+        for i in 0..<m1Mac.host.grid.count { m1Mac.host.ledger.scheduleRepaint(i) }
+        m1Mac.encodeFrame()
+        #expect(m1Mac.settle())
+        #expect(m1Mac.canvasMatchesFrame())
+        #expect(m1Mac.host.stats.metalWebpBatches >= 1, "base Apple7 must offload >= 192-tile post-dissolve chunks to Metal VP8L")
+        #expect(m1Mac.host.stats.metalWebpTiles >= 260)
+    }
 }
 #endif

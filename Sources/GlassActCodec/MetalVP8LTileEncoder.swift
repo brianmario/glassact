@@ -95,6 +95,22 @@ public final class MetalVP8LTileEncoder: @unchecked Sendable {
             && !device.name.localizedCaseInsensitiveContains("paravirtual")
     }
 
+    /// True on a base `Apple7` GPU (`7/8`-core M1 with `<= 4` Performance CPU cores).
+    public static let isBaseApple7GPU: Bool = {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              device.supportsFamily(.apple7),
+              !device.supportsFamily(.apple8),
+              !device.name.localizedCaseInsensitiveContains("paravirtual") else {
+            return false
+        }
+        var perfCores: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &perfCores, &size, nil, 0) == 0, perfCores > 0 {
+            return perfCores <= 4
+        }
+        return ProcessInfo.processInfo.activeProcessorCount <= 8
+    }()
+
     /// Diagnostic error from the last shader compile attempt, if any.
     public static var lastCompileError: String? {
         pipelineCache.withLock { $0.lastError }

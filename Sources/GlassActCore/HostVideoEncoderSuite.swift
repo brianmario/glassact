@@ -1,4 +1,5 @@
 public import Foundation
+import GlassActCodec
 import GlassActWire
 
 /// What a Host encodes video regions with (§4.6, #42): hardware HEVC, plus an
@@ -80,12 +81,22 @@ public struct HostVideoEncoderSuite: Sendable {
         prepareHandler(done ?? { _, _ in })
     }
 
+    /// Hardware detection for base `Apple7` GPUs (`7/8`-core M1 with `<= 4` P-cores) on macOS.
+    public static var detectBaseApple7GPU: Bool {
+        #if os(macOS)
+        MetalVP8LTileEncoder.isBaseApple7GPU
+        #else
+        false
+        #endif
+    }
+
     /// Tile-only mode: no video encoders are offered.
     public static let tileOnly = HostVideoEncoderSuite(
         preference: [],
         av1FromGlassAct: false,
         summary: "none (tile-only)",
         videoEnabled: false,
+        isBaseApple7GPU: detectBaseApple7GPU,
         make: { _, _ in nil }
     )
 
@@ -95,6 +106,7 @@ public struct HostVideoEncoderSuite: Sendable {
             preference: [VideoCodec.hevc],
             av1FromGlassAct: false,
             summary: "HEVC",
+            isBaseApple7GPU: detectBaseApple7GPU,
             make: { codec, queue in
                 codec == VideoCodec.hevc ? VTHEVCRegionEncoder(callbackQueue: queue) : nil
             }

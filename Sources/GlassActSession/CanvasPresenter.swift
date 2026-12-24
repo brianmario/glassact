@@ -95,7 +95,63 @@ public final class CanvasPresenter {
     private var renderer: MetalCanvasRenderer?
     private var pendingFirstPicture: SessionMilestones?
     private var pendingStepAfterBlit = false
+    private var displayLinkActive = false
+    private var drawablesPendingPresent = 0
+    private var pendingEngineWake = false
     private let presentTimestamps = PresentTimestampRing()
+
+    /// Enables or disables event-driven mid-VSync wakeups from `ViewerEngine` while a
+    /// `GlassActCanvasView` display link is running (`0` idle timers / `0` work when stopped, `INV-10`).
+    package func setDisplayLinkActive(_ active: Bool) {
+        guard displayLinkActive != active else { return }
+        displayLinkActive = active
+        if !active {
+            pendingEngineWake = false
+        }
+        let ownerID = ObjectIdentifier(self)
+        let queue = self.queue
+        let engine = self.engine
+        if active {
+            queue.async { [weak self] in
+                engine.onPresentNeededOwner = ownerID
+                engine.onPresentNeeded = { [weak self] in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.stepFromEngineWake()
+                        }
+                    }
+                }
+            }
+        } else {
+            queue.async {
+                if engine.onPresentNeededOwner == ownerID {
+                    engine.onPresentNeeded = nil
+                    engine.onPresentNeededOwner = nil
+                }
+            }
+        }
+    }
+
+    private func stepFromEngineWake() {
+        guard displayLinkActive else { return }
+        guard !blitInFlight, drawablesPendingPresent == 0 else {
+            pendingEngineWake = true
+            return
+        }
+        _ = step()
+    }
+
+    deinit {
+        let ownerID = ObjectIdentifier(self)
+        let queue = self.queue
+        let engine = self.engine
+        queue.async {
+            if engine.onPresentNeededOwner == ownerID {
+                engine.onPresentNeeded = nil
+                engine.onPresentNeededOwner = nil
+            }
+        }
+    }
 
     /// Called by the views when they start a display link. Defer allocating
     /// the IOSurface pair until a caller actually takes the fallback path.
@@ -122,6 +178,8 @@ public final class CanvasPresenter {
         metal?.layer.removeFromSuperlayer()
         metal = nil
         renderer = nil
+        drawablesPendingPresent = 0
+        pendingEngineWake = false
     }
 
     /// Creates a presenter backed by a `ViewerController` (recording first-picture,
@@ -175,6 +233,8 @@ public final class CanvasPresenter {
         metal?.configure(colorMode: newColorMode)
         metal?.redraw = true
         pendingStepAfterBlit = false
+        drawablesPendingPresent = 0
+        pendingEngineWake = false
         currentSurface = nil
         if notifyGrid { onGridChanged?(newGrid) }
     }
@@ -189,6 +249,7 @@ public final class CanvasPresenter {
             return false
         }
         pendingStepAfterBlit = false
+        pendingEngineWake = false
         guard grid != nil || autoAdoptGrid else { return false }
         if let grid, let metal {
             if renderer == nil { renderer = MetalCanvasRenderer(grid: grid, colorMode: colorMode) }
@@ -247,7 +308,21 @@ public final class CanvasPresenter {
 
     private func stepMetal(_ target: MetalCanvasTarget, renderer: MetalCanvasRenderer) {
         blitInFlight = true
+        drawablesPendingPresent += 1
         let gen = generation
+        var drawRetired = false
+        let retireDraw: @MainActor () -> Void = { [weak self] in
+            guard !drawRetired else { return }
+            drawRetired = true
+            guard let self, self.generation == gen else { return }
+            if self.drawablesPendingPresent > 0 {
+                self.drawablesPendingPresent -= 1
+            }
+            if self.pendingEngineWake, self.displayLinkActive, !self.blitInFlight, self.drawablesPendingPresent == 0 {
+                self.pendingEngineWake = false
+                _ = self.step()
+            }
+        }
         let redraw = target.redraw
         target.redraw = false
         let shouldCheckGrid = autoAdoptGrid
@@ -258,10 +333,12 @@ public final class CanvasPresenter {
                 let resized = shouldCheckGrid && engine.grid != renderer.grid ? engine.grid : nil
                 let changedColor = engine.colorMode != renderer.colorMode ? engine.colorMode : nil
                 DispatchQueue.main.async {
+                    retireDraw()
                     self?.blitLanded(nil, resizedGrid: resized, changedColor: changedColor, generation: gen)
                 }
             case .failed:
                 DispatchQueue.main.async {
+                    retireDraw()
                     guard let self else { return }
                     self.releaseBlitAndDrainPending()
                     if self.generation == gen { self.fallBack() }
@@ -280,7 +357,8 @@ public final class CanvasPresenter {
                 let tsTicket = controller == nil ? nil : presentTimestamps.store(renderer.captureTimestampsUS)
                 target.draw(renderer, generation: gen, onPresented: { [weak self] presentedUS in
                     DispatchQueue.main.async {
-                        guard let self, self.generation == gen else {
+                        defer { retireDraw() }
+                        guard let presentedUS, let self, self.generation == gen else {
                             if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
                             return
                         }
@@ -296,13 +374,16 @@ public final class CanvasPresenter {
                         case .completed:
                             self.releaseBlitAndDrainPending()
                         case .stale:
+                            retireDraw()
                             if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
                             self.releaseBlitAndDrainPending()
                         case .retry:
+                            retireDraw()
                             if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
                             if self.generation == gen { target.redraw = true }
                             self.releaseBlitAndDrainPending()
                         case .failed:
+                            retireDraw()
                             if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
                             let hadPending = self.pendingStepAfterBlit
                             self.blitInFlight = false
@@ -328,6 +409,9 @@ public final class CanvasPresenter {
             return
         }
         reconfigure(grid: discovered, colorMode: discoveredColor)
+        if displayLinkActive {
+            _ = step()
+        }
     }
 
     private func blitLanded(_ frame: SurfacePresenter.Frame?, resizedGrid: TileGrid?,
@@ -342,10 +426,12 @@ public final class CanvasPresenter {
         }
         if let resizedGrid {
             reconfigure(grid: resizedGrid, colorMode: changedColor ?? colorMode)
+            if displayLinkActive { _ = step() }
             return
         }
         if let changedColor, let grid {
             reconfigure(grid: grid, colorMode: changedColor, notifyGrid: false)
+            if displayLinkActive { _ = step() }
             return
         }
         if let frame {

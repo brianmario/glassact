@@ -208,6 +208,7 @@ extension ViewerEngine {
         public var videoFramesApplied: Int
         public var videoDropped: Int
         public var videoDecodeFailures: Int
+        public var videoResyncDrops: Int
         public var videoDecoderStalls: Int
         public var videoSyncRequests: Int
     }
@@ -257,6 +258,7 @@ extension ViewerEngine {
             videoFramesApplied: stats.videoFramesApplied,
             videoDropped: stats.videoDropped,
             videoDecodeFailures: stats.videoDecodeFailures,
+            videoResyncDrops: stats.videoResyncDrops,
             videoDecoderStalls: stats.videoDecoderStalls,
             videoSyncRequests: stats.videoSyncRequests
         )

@@ -62,9 +62,16 @@ extension HostEngine {
     static let webpTileLimit = 320 // z4 ≈ 240 µs/tile serial; fanned out across workers ≈ 8 ms worst case
     #if os(macOS)
     /// Minimum full 64×64 VP8L tile count before offloading the tick's VP8L batch
-    /// to the Apple-silicon Metal GPU (accounts for cold-clock GPU DVFS between
-    /// paced 60 Hz ticks; measured on real 5K `.scap` traces in BENCHMARKS.md).
+    /// to the Apple-silicon Metal GPU on 12+ core Macs (`768`, accounting for cold-clock
+    /// GPU DVFS between paced 60 Hz ticks; measured on real 5K `.scap` traces in BENCHMARKS.md).
     static let metalWebpMinTiles = 768
+    /// Lower Metal VP8L offload threshold (`192` full 64×64 tiles) on base `Apple7` (`7/8`-core M1,
+    /// `<= 4` P-cores) Hosts where `SendGovernor`-chunked `192–512`-tile post-dissolve repaints
+    /// otherwise saturate the 4 Firestorm P-cores and trigger `INV-4` capture drops.
+    static let baseApple7MetalWebpMinTiles = 192
+    var effectiveMetalWebpMinTiles: Int {
+        hostIsBaseApple7GPU ? Self.baseApple7MetalWebpMinTiles : Self.metalWebpMinTiles
+    }
     #endif
     static let webpTileLimitSettleCap = 4096 // ~15 ms on Metal GPU (~45 ms on 12-core CPU)
     /// DELTA — per-worker per-tick pixel budget for VP8L sub-rect trials

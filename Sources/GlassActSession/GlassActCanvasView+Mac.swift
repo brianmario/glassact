@@ -300,6 +300,7 @@ open class GlassActCanvasView: NSView {
         let alreadyRunning = cleanup.withLock { $0.link != nil }
         guard !alreadyRunning else { return }
         binding.presenter.attachMetal(to: contentLayer)
+        binding.presenter.setDisplayLinkActive(true)
         layoutContent()
         let link = displayLink(target: self, selector: #selector(present))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
@@ -315,6 +316,7 @@ open class GlassActCanvasView: NSView {
             return current
         }
         link?.invalidate()
+        binding.presenter.setDisplayLinkActive(false)
     }
 
     /// Runs one present tick manually (useful for deterministic testing without
