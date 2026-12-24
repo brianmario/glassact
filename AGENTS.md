@@ -135,6 +135,14 @@ retransmission.
   full-scans every tick (nil dirty rects), which re-volunteers every tile
   and hides a tile the engine forgot to re-send
   (see `Tests/CoreTests/StrandedTileTests.swift`).
+- **No personal or local-network identifiers:** never commit real computer or
+  Bonjour names (`*-iMac.local`, `<Name>’s Mac`), hardcoded `/Users/<name>`
+  paths, real LAN/Tailnet IPs, MAC-derived EUI-64 `fe80::…ff:fe…` link-local
+  addresses, or real host-key fingerprints in code, tests, `BENCHMARKS.md`,
+  commit messages, or PRs. Use generic hardware descriptions,
+  `FileManager.default.homeDirectoryForCurrentUser` / `$HOME`, and synthetic
+  test literals (`192.168.1.x`, `10.0.0.x`, `100.64.0.x`, `fe80::1`,
+  `studio.local`).
 
 ## Commands
 

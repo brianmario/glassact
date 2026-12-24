@@ -399,7 +399,8 @@ struct MetalVP8LTileEncoderTests {
         ))
 
         // Real 5K .scap desktop frame benchmarks (when local traces exist).
-        let traceDir = "/Users/brianmario/Library/Application Support/Glass Act/traces"
+        let traceDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Glass Act/traces").path
         let traces: [(name: String, file: String)] = [
             ("typing-cc",   "glassact-1786116323.scap"),
             ("scroll-win",  "glassact-1786116475.scap"),
