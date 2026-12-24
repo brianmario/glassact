@@ -236,7 +236,7 @@ struct CloseFrame {
 }
 
 pub struct Connection<C = NewReno> {
-    role: Role,
+    pub(crate) role: Role,
     local_cid: Cid,
     tx_cid: Cid,
     client_initial_dcid: Cid,
@@ -2970,5 +2970,68 @@ mod audio_tests {
                 host.recv(now, &mut wire[..n]);
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "sim"))]
+mod ack_tests {
+    use super::*;
+    use crate::sim::test_keys;
+
+    /// Everything `from` has to send at `now`, handed to `to` in order.
+    fn deliver(now: u64, from: &mut Connection<NewReno>, to: &mut Connection<NewReno>) -> usize {
+        let mut wire = [0; 1200];
+        let mut packets = 0;
+        while let Some(n) = from.poll_transmit(now, &mut wire) {
+            to.recv(now, &mut wire[..n]);
+            packets += 1;
+        }
+        packets
+    }
+
+    /// The round trip jumps past the probe timeout, so the Host resends video the Viewer already
+    /// has. Both copies are acknowledged, and the stream's unacknowledged bytes must still fall to
+    /// zero after it: the Host's delivery watchdog (DESIGN §4.6) reads them.
+    #[test]
+    fn a_probe_for_delivered_video_does_not_strand_the_unacked_count() {
+        let (tx, rx) = test_keys(b"probe").unwrap();
+        let mut host = Connection::new(tx, 1200);
+        let mut viewer = Connection::new(rx, 1200);
+        viewer.role = Role::Client; // VIDEO is server-initiated and unidirectional.
+        let mut now = 1_000;
+        for _ in 0..20 {
+            host.write_video(&[5; 3000]);
+            deliver(now, &mut host, &mut viewer);
+            now += 30_000; // past the Viewer's delayed ACK
+            deliver(now, &mut viewer, &mut host);
+        }
+        assert_eq!(host.video_unacked(), 0);
+
+        // The Viewer's ACKs are held up until the Host has probed.
+        host.write_video(&[6; 3000]);
+        deliver(now, &mut host, &mut viewer);
+        let mut late = Vec::new();
+        let mut wire = [0; 1200];
+        while let Some(n) = viewer.poll_transmit(now + 30_000, &mut wire) {
+            late.push(wire[..n].to_vec());
+        }
+        assert!(!late.is_empty());
+        now = host.timeout().unwrap().max(now + 30_000);
+        host.on_timeout(now);
+        assert!(host.stats.ptos > 0);
+        assert!(deliver(now, &mut host, &mut viewer) > 0, "the probe");
+        for p in &mut late {
+            host.recv(now, p);
+        }
+        for _ in 0..20 {
+            now += 30_000;
+            deliver(now, &mut viewer, &mut host);
+            host.write_video(&[7; 3000]);
+            deliver(now, &mut host, &mut viewer);
+        }
+        now += 30_000;
+        deliver(now, &mut viewer, &mut host);
+        assert_eq!(viewer.video_readable().len(), 41 * 3000);
+        assert_eq!(host.video_unacked(), 0);
     }
 }
