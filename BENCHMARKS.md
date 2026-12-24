@@ -488,6 +488,32 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### A stalled video flight on a proven LAN restarts at full quality instead of a compact sync (2026-12-24)
+
+Apple M4 Pro, macOS 27.3, load average 3.6. When a video flight blew its delivery budget
+(DESIGN §4.6), Rung 1 took what drained *during the stall* for the link's rate, so a LAN that
+had carried tens of Mbit/s a moment earlier came back with a tiny low-colour sync frame and a
+rate clamped to near zero, then sharpened slowly. On a `< 10 ms` path that delivered
+`≥ 6 Mbit/s` since the last abort, the Host now restarts the same codec with an ordinary sync
+frame at half the proven rate. A second stall with nothing proven in between still takes Rung 1.
+
+`replay --mode loop --video vt --frames 240 --latency 1-2 --link-mbit 24 --link-buffer-ms 50
+--fault-stall 60,2200` on `photos` (5K). The new `--fault-stall n,ms` drops the link to
+32 kbit/s for `ms` once `n` frames are sent; `--no-stall-restart` is the old behaviour.
+
+| One 2.2 s stall | Before (`--no-stall-restart`) | After |
+|---|---|---|
+| Response at 1.5 s | compact sync | restart |
+| Video cap within the next second | `0.26 Mbit/s` | **`5.97 Mbit/s`** |
+| Mean PSNR of scored frames | `34.36 dB` | **`38.76 dB`** |
+| SSIM mean (min) | `0.9374` (`0.9009`) | **`0.9742` (`0.9637`)** |
+| Video frames sent | `154` | `118` |
+| Video bytes | `7.66 MB` | `13.91 MB` |
+
+The cost is frame rate and bytes: 23 % fewer frames, each at the quality the link can carry.
+What stalled the flight on the live Mac isn't known yet, so this changes the recovery, not the
+stall. The Host's log now has a line with the readings each time a budget is blown.
+
 ### Live M1 over-the-network 3-codec matrix, `4.50 MP` base-`Apple7` routing, Tier-2 `85 ms` 2-slot overlap fix, `192`-tile M1 Metal `VP8L` post-dissolve offload, double-buffered event-driven Viewer present, and `video_resync_drops` telemetry (2026-12-23)
 
 Apple M4 Pro (`Mac16,11`, 14 cores, 64 GB, macOS 27.3; `uptime` load averages `2.22–3.03` across local 5K digest and encode verification) paired over physical Gigabit/Wi-Fi LAN (`glassact-2` ALPN, `X25519MLKEM768`) with an Apple M1 iMac (8-core M1, 8-core Apple7 GPU, 16 GB; `uptime` load averages `1.85–2.64` across CLI `glassact-bench` verification and live 9-phase GUI sweeps at `2560×1440` `3.69 MP` and `3682×2380` `8.76 MP`), Release `Glass Act Host.app` / `Glass Act Viewer.app` / `glassact-bench` / `gpu-codec-bench` (`perf/apple7-routing-and-viewer-latency` off `a68196a`; zero wire or capability changes, `WireVersion.current = 4` and `GSCC_VERSION = 1` unchanged; Tier-0 5K `photos` 30 f `q = 28` digest `0x0ca7ba4007f4825d` = `3,219,133 B` bit-exact; `0` static `_MTL*` symbols in universal `arm64` + `x86_64` `libglassact_rust.a`; `INV-1..INV-10` and `INV-7` `0` steady-state heap allocations verified across `1,367` Release Swift tests, `43/43` physical-GPU `rust/gpu-codec` tests, and `61/61` `rust/quic` tests):

@@ -110,6 +110,9 @@ public struct HostStats: Sendable {
     public var videoStreamAborts = 0
     /// Rung 1 compact sync-frame recoveries attempted on a replacement `'V'` stream.
     public var videoRung1Recoveries = 0
+    /// Video flights that stalled on a path proven fast since the last abort: restarted with an
+    /// ordinary sync frame in the same codec instead of a Rung 1 compact one (§4.6).
+    public var videoStallRestarts = 0
     /// Rung 2 video aborts that dissolved the region to governed `64×64` tiles.
     public var videoRung2Fallbacks = 0
     /// SYNC_REQUESTs for the live region (§4.6), sync frames sent in answer
@@ -588,6 +591,9 @@ public final class HostEngine: @unchecked Sendable {
     /// Experiment (the bench's `--no-codec-upgrade`): false keeps a live region's codec until it
     /// dissolves, as before 26.11.3.
     public var upgradesLiveRegions = true
+    /// Experiment (the bench's `--no-stall-restart`): false takes Rung 1's compact sync frame for
+    /// every blown delivery budget, as through 26.12.8-rc10.
+    public var restartsStalledVideo = true
     /// Minimum region pixel count (`4.50 MP`, above 13" M1 Retina `2560×1600` `4.10 MP` and QHD
     /// `2560×1440` `3.69 MP`) at which a base `Apple7` (`7/8`-core M1) Host routes video regions
     /// directly to the dedicated Apple Media Engine (`VTHEVCRegionEncoder`) without prewarming or
@@ -635,6 +641,26 @@ public final class HostEngine: @unchecked Sendable {
     /// An encoder stopped answering (engine queue): its codec, and whether
     /// video goes on with another (false: lossless tiles from now on).
     public var onVideoEncoderStalled: ((_ codec: UInt8, _ videoContinues: Bool) -> Void)?
+    /// A video flight blew its delivery budget (§4.6): what the engine did, and the readings it
+    /// judged by.
+    public struct VideoRecovery: Sendable, Equatable {
+        public enum Action: String, Sendable { case restart, compactSync, tiles }
+        public var action: Action
+        /// The codec that stalled.
+        public var codec: UInt8
+        public var elapsedUS: UInt64
+        public var offeredBytes: Int
+        public var inFlightBytes: Int
+        public var backlogBytes: Int
+        public var rttUS: UInt64
+        public var minRTTUS: UInt64
+        /// Bytes/s: what drained during the flight, and the most the path delivered since the
+        /// last abort.
+        public var drainedRate: Int
+        public var provenRate: Int
+    }
+    /// Engine queue, once per blown budget.
+    public var onVideoRecovery: ((VideoRecovery) -> Void)?
     /// Whether the link has room for AV1, judged once a second.
     var linkRoom = LinkRoomPolicy()
     /// Spatial tandem (2-region VT HEVC + Hybrid AV1) for large high-refresh displays (§4.6).
@@ -809,6 +835,9 @@ public final class HostEngine: @unchecked Sendable {
     /// and prevents app-limited sparse `< 125 KB/s` UI streaming from false-tripping Rung 1.
     public static let videoDeliveryMinRung1RemainingBytes = 16_384
     public static let videoRung2SuppressUS: UInt64 = 8_000_000
+    /// Delivered rate (`6 Mbit/s`, where `GSC4` keeps full chroma) a `< 10 ms` path must have
+    /// shown since the last abort for a blown delivery budget to count as a stall, not a thin link.
+    public static let videoStallRestartMinBytesPerSecond = 750_000
     public static let cursorFoveaTileRadius = 4
 
     /// Latest engine timestamp observed across `encodeTick`, `handleControl`, and `tick`.
@@ -835,6 +864,8 @@ public final class HostEngine: @unchecked Sendable {
     /// Two-rung thin-link recovery state (`0` = normal, `1` = compact sync on replacement `'V'`, `2` = tile fallback).
     public internal(set) var videoRecoveryRung = 0
     var videoRung1FramesSentAtEntry = 0
+    /// Engine time of the last `abortVideoStream()` (0: none this session).
+    var lastVideoAbortUS: UInt64 = 0
     var videoSuppressedUntilUS: UInt64 = 0
     var isVideoSuppressedByRung2: Bool {
         videoSuppressedUntilUS != 0 && latestEngineNowUS < videoSuppressedUntilUS

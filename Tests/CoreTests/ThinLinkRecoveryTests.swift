@@ -341,6 +341,76 @@ import GlassActTestSupport
         #expect(gov.bucketCapacity(.auto) >= gov.admissionEstimate)
     }
 
+    /// A 24 Mbit/s LAN that stops carrying video for ~2 s mid-session.
+    private func stalledLAN() -> (h: Harness, encoders: () -> [SizedVideoEncoder], recoveries: () -> [HostEngine.VideoRecovery]) {
+        final class Log { var encoders: [SizedVideoEncoder] = []; var recoveries: [HostEngine.VideoRecovery] = [] }
+        let log = Log()
+        var faults = FaultConfig()
+        faults.latencyMinUS = 1_000
+        faults.latencyMaxUS = 2_000
+        faults.seed = 7
+        let h = Harness(
+            width: 384, height: 384, faults: faults, video: true,
+            hostCodecs: [VideoCodec.av1], viewerCodecs: [VideoCodec.av1],
+            encoderFactory: { codec in
+                guard codec == VideoCodec.av1 else { return nil }
+                let enc = SizedVideoEncoder(normalSyncBytes: 120_000, compactSyncBytes: 14_000, interBytes: 25_000)
+                log.encoders.append(enc)
+                return enc
+            },
+            decoderFactory: { SizedVideoDecoder() },
+            hostAV1FromGlassAct: true, sendClock: true)
+        h.host.crispLANMotionGating = false
+        h.host.onVideoRecovery = { log.recoveries.append($0) }
+        h.link.bottleneck = .init(bytesPerSecond: 3_000_000, bufferBytes: 150_000)
+        return (h, { log.encoders }, { log.recoveries })
+    }
+
+    private func move(_ h: Harness, frames: Int, phase: Int, until stop: () -> Bool = { false }) {
+        let box = DirtyRect(x: 0, y: 0, width: 384, height: 384)
+        for step in 0..<frames where !stop() {
+            Self.paintPhotoRect(&h.frame, x: 0, y: 0, w: 384, h: 384, phase: phase + step)
+            h.encodeFrame(dirtyRects: [box])
+            h.run(untilUS: h.now + 16_667)
+        }
+    }
+
+    /// The stall's own drain (~0) must not become the session's rate, nor its picture a compact one.
+    @Test func stallOnAProvenLANRestartsAtFullQuality() throws {
+        let (h, encoders, recoveries) = stalledLAN()
+        move(h, frames: 240, phase: 1)
+        #expect(recoveries().isEmpty)
+        h.link.bottleneck = .init(bytesPerSecond: 20_000, bufferBytes: 3_000)
+        move(h, frames: 240, phase: 300, until: { !recoveries().isEmpty })
+        let recovery = try #require(recoveries().first)
+        h.link.bottleneck = .init(bytesPerSecond: 3_000_000, bufferBytes: 150_000)
+
+        #expect(recovery.action == .restart)
+        #expect(recovery.drainedRate < HostEngine.videoDeliveryAbortMaxDrainBytesPerSecond)
+        #expect(recovery.provenRate >= HostEngine.videoStallRestartMinBytesPerSecond)
+        #expect(h.host.videoRecoveryRung == 0)
+        #expect(h.host.stats.videoStallRestarts == 1 && h.host.stats.videoRung1Recoveries == 0)
+        #expect(encoders().reduce(0) { $0 + $1.compactSyncCount } == 0)
+        #expect(h.host.videoRate.rate >= recovery.provenRate / 4)
+        #expect(h.host.governor.autoRate >= recovery.provenRate / 4)
+
+        let applied = h.viewer.stats.videoFramesApplied
+        move(h, frames: 60, phase: 700)
+        #expect(h.viewer.stats.videoFramesApplied > applied)
+        #expect(recoveries().count == 1)
+        #expect(h.settle(maxSimMS: 20_000))
+    }
+
+    /// A LAN that stays thin proves nothing after the restart: the compact rung follows.
+    @Test func lanThatStaysThinStillReachesTheCompactRung() {
+        let (h, _, recoveries) = stalledLAN()
+        move(h, frames: 240, phase: 1)
+        h.link.bottleneck = .init(bytesPerSecond: 20_000, bufferBytes: 3_000)
+        move(h, frames: 600, phase: 300, until: { recoveries().count >= 2 })
+        #expect(recoveries().map(\.action) == [.restart, .compactSync])
+        #expect(h.host.stats.videoRung1Recoveries == 1)
+    }
+
     @Test func sparseAppLimitedStreamingAndDissolveReformDoNotFalseTripRung1() {
         ///Controllable transport exposing `tracksVideoInFlight = true`, `canAbortVideoStream = true`,
         /// `videoBacklogBytes = 0`, controllable `videoInFlightBytes`, and a `2.6 ms` LAN `transportRTT`.
