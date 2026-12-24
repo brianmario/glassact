@@ -423,6 +423,11 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     host.hostIsBaseApple7GPU = HostVideoEncoderSuite.detectBaseApple7GPU
     if opts.has("no-handoff") { host.overlayHandoff = false }
     if opts.has("no-codec-upgrade") { host.upgradesLiveRegions = false }
+    if opts.has("no-stall-restart") { host.restartsStalledVideo = false }
+    host.onVideoRecovery = { r in
+        print("  [t=\(link.nowUS / 1000) ms] video stalled: \(r.action) after \(r.elapsedUS / 1000) ms, "
+              + "drained \(r.drainedRate) B/s, proven \(r.provenRate) B/s")
+    }
     if opts.has("no-tandem") { host.tandemEnabled = false }
     if opts.has("no-perceptual-settle") { host.perceptualSettleEnabled = false }
     if opts.has("no-persistent-gsc4") { host.persistentGSC4Enabled = false }
@@ -538,6 +543,21 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     // The governor's rate every 100 ms of virtual time while frames play.
     var governorSamples: [Int] = []
     var nextGovernorSampleUS: UInt64 = 0
+    // --fault-stall n,ms
+    var stall = counts("fault-stall")
+    let healthyLink = link.bottleneck
+    var stallEndsUS: UInt64?
+    func stallTick() {
+        if stall.count == 2, healthyLink != nil, host.stats.videoFramesSent >= stall[0] {
+            stallEndsUS = link.nowUS + UInt64(max(0, stall[1])) * 1000
+            stall = []
+            link.bottleneck = .init(bytesPerSecond: 4_000, bufferBytes: 3_000)
+        }
+        if let end = stallEndsUS, link.nowUS >= end {
+            stallEndsUS = nil
+            link.bottleneck = healthyLink
+        }
+    }
     // the video faults that come by the Host's frame count
     var hostResetDueUS: UInt64?
     func videoFaultsTick() {
@@ -572,6 +592,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
             link.advance(toUS: t)
             drainVTOutput()
             if videoFaults.active { videoFaultsTick() }
+            stallTick()
             timed(&timings.viewerTick) { viewer.tick(nowUS: link.nowUS) }
             timed(&timings.hostTick) { host.tick(nowUS: link.nowUS) }
             if timeline && t >= nextTimelineUS {
@@ -979,7 +1000,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     link: \(host.linkReports) reports, capacity \(String(format: "%.2f", Double(host.linkCapacityBytesPerSecond * 8) / 1e6)) Mbit/s  \
     regions without AV1 (thin link) \(host.stats.videoRegionsWithoutAV1)  codec upgrades \(host.stats.videoCodecUpgrades)\(host.stats.videoCodecStepDowns > 0 ? "  step-downs \(host.stats.videoCodecStepDowns)" : "")  \
     auto-scale \(autoScaleUS.map { String(format: "at %.1f s", Double($0) / 1e6) } ?? "never")  \
-    \(host.stats.videoStreamAborts > 0 || host.stats.videoRung2Fallbacks > 0 ? "aborts \(host.stats.videoStreamAborts) (rung1 \(host.stats.videoRung1Recoveries) rung2 \(host.stats.videoRung2Fallbacks))  " : "")\
+    \(host.stats.videoStreamAborts > 0 || host.stats.videoRung2Fallbacks > 0 ? "aborts \(host.stats.videoStreamAborts) (rung1 \(host.stats.videoRung1Recoveries) rung2 \(host.stats.videoRung2Fallbacks) restarts \(host.stats.videoStallRestarts))  " : "")\
     gate at end: rate \(String(format: "%.2f", Double(host.videoRate.rate * 8) / 1e6)) Mbit/s, \
     \(host.videoRate.linkMeasurements) link measurements, \(host.videoRate.backoffs) backoffs, \
     startup cap \(host.videoRate.startupCap.map { String(format: "%.1f Mbit/s", Double($0) / 1e6) } ?? "none")

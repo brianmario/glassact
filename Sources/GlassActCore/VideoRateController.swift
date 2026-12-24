@@ -506,14 +506,16 @@ public struct VideoRateController: Sendable {
     /// Clamps `rate` directly to a delivery time-budget drain reading (`bytesDrained / budgetElapsed`)
     /// after an oversized video flight is truncated (`RESET_STREAM`), leaving one frame's token
     /// allowance so the replacement stream's compact recovery sync frame can be submitted immediately.
-    public mutating func clampToMeasuredDrain(bytesPerSecond: Int, nowUS: UInt64, backlogBytes: Int = 0) {
+    /// `restoring`: also lifts a `rate` that collapsed during the stall (the reading is a proven rate).
+    public mutating func clampToMeasuredDrain(bytesPerSecond: Int, nowUS: UInt64, backlogBytes: Int = 0,
+                                              restoring: Bool = false) {
         let target = Int(Double(max(0, bytesPerSecond)) * Self.linkHeadroom)
         let clamped = min(maxRateBytesPerSecond, max(minRateBytesPerSecond, target))
-        if rate == 0 || clamped < rate {
+        if restoring || rate == 0 || clamped < rate {
             if pushbackRate == 0, rate > 0 { pushbackRate = Double(rate) }
             rate = clamped
         }
-        startupCap = min(startupCap ?? Int.max, max(minRateBytesPerSecond * 8, rate * 8))
+        startupCap = min(restoring ? Int.max : startupCap ?? Int.max, max(minRateBytesPerSecond * 8, rate * 8))
         tokens = effectiveMinQueueBytes
         tokensAtUS = nowUS
         lastBackoffUS = nowUS

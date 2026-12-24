@@ -9,7 +9,7 @@ import GlassActWire
 /// Flags that only mean something in `--mode loop`.
 private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video", "golden", "av1-vbr", "av1-target-pct", "no-fresh-queue", "no-link-reports", "av1-qmax", "max-qp", "settle-s", "min-encoder-cap", "prefer-sharpness", "prefer-smoothness", "no-codec-upgrade",
                              "link-mbit", "link-kbit", "link-buffer-ms", "hybrid-q", "gsc-q", "gsc-effort", "hybrid-colour", "hybrid-key-ms", "hybrid-key-link-ms", "hybrid-min-qindex", "hybrid-fast-cdef", "no-key-complexity", "frames", "score-every", "present-frames",
-                             "fault-decode", "fault-reset", "fault-dissolve", "check-pictures",
+                             "fault-decode", "fault-reset", "fault-dissolve", "fault-stall", "no-stall-restart", "check-pictures",
                              "no-check-pictures", "fault-reset-untold", "decoder", "chroma", "score-rgb-every",
                              "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat", "capture-hz", "no-tandem", "no-perceptual-settle", "no-persistent-gsc4"]
 
@@ -48,6 +48,8 @@ let replayCommand = Command(
         .string("fault-decode", "<n,…>", "loop, real codecs: the Viewer's nth frames (from 1, over the session) reach its decoder corrupted, which fails and is rebuilt (deterministic)"),
         .string("fault-reset", "<n,…>", "loop, real codecs: the video stream fails once the Host has sent n frames (what's in flight is lost; the Viewer hears at once, the Host 20 ms later)"),
         .string("fault-dissolve", "<n,…>", "loop, real codecs: the Host's region dissolves once it has sent n frames (it re-forms as the screen changes)"),
+        .string("fault-stall", "<n,ms>", "loop with --link-mbit: once the Host has sent n frames, the link carries next to nothing (32 kbit/s) for ms milliseconds"),
+        .bool("no-stall-restart", "loop experiment: a stalled video flight always restarts with Rung 1's compact sync frame (through 26.12.8-rc10)"),
         .bool("no-check-pictures", "loop, --video hybrid: no picture check with --fault-* (the encoder as the product runs it, without its reconstruction)"),
         .bool("fault-reset-untold", "loop: with --fault-reset, the Host is never told (the Viewer's sync requests recover the region in place)"),
         .bool("check-pictures", "loop, --video hybrid: check every frame the Viewer shows against the encoder's reconstruction (on with any --fault-*)"),

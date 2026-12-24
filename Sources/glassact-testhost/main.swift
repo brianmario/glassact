@@ -549,6 +549,7 @@ final class TestHost: @unchecked Sendable {
         engine.onVideoCodecChanged = { codec in
             print("glassact-testhost: video \(codec.map(VideoCodec.name) ?? "off")")
         }
+        engine.onVideoRecovery = { print("glassact-testhost: video stalled — \($0)") }
         engine.onResizeRequested = { [weak self] mode, w, h, scale in self?.resize(mode: mode, w: w, h: h, scale: scale) }
         engine.onFailed = { reason in print("glassact-testhost: session failed — \(reason)") }
         self.engine?.onFailed = nil

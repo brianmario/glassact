@@ -1609,6 +1609,14 @@ first negotiated codec whose encoder starts; START carries its id.
   sync flights with `< 64 KB` unsent remaining), and empty-backlog
   (`videoBacklogBytes == 0`) app-limited sparse `< 125 KB/s` UI streaming or
   uncongested `< 10 ms` `minRTT` LANs (`srtt < minRTT + 30 ms`):
+  - **Stall restart (proven LAN):** on a `< 10 ms` path whose `RECEIVED` reports
+    show `≥ 6 Mbit/s` delivered within the last `60 s` and since the last abort,
+    the flight stalled on a link that isn't thin. The host truncates the stream
+    and restarts the same codec at Rung 0 with an ordinary sync frame, setting
+    `VideoRateController` and clamping `SendGovernor` to half the proven rate
+    rather than to what drained during the stall. A path that proves nothing
+    after the restart takes Rung 1 at the next blown budget. Each blown budget
+    reaches the Host's log with its readings (`HostEngine.onVideoRecovery`).
   - **Rung 1 (compact sync on replacement `'V'` stream):** truncates the queued
     stream via `abortVideoStream()` (QUIC `RESET_STREAM` error `1`), clamps
     `VideoRateController` and `SendGovernor` to the measured drain rate
