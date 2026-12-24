@@ -488,6 +488,32 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### A probe for delivered video left the Host counting every later byte as undelivered (2026-12-24)
+
+`SendStream::on_acked` (`rust/quic`) kept a stream's unacknowledged count wrong for good after one
+unlucky probe. When the round trip jumps past the probe timeout (roughly SRTT + 25 ms and up), the
+Host resends video the Viewer already has, and both copies are acknowledged. The second ACK put a
+range below the stream's `base` into the acknowledged set, where it stayed the first range, and
+only the first range can advance `base`. From then on `unacked` grew with everything sent, and the
+send buffer with it, while the Viewer received it all. The delivery watchdog (DESIGN §4.6) reads
+that count: at the next moment SRTT rose 30 ms over the minimum it saw at least 1.5 s of video
+"undelivered", reset the stream and restarted at a rate near zero. The fix ignores the part of an
+ACK that is already below `base`.
+
+Simulated (virtual time, seeds 1 to 20): 1.05 MB/s of video in 27 frames a second over a clean
+100 Mbit/s path of 3 ms minimum and 5 to 7 ms typical round trip, with a 40, 60 or 95 ms spike of
+100 to 400 ms at 5 s and again at 8 s, and the watchdog's own arithmetic beside it.
+
+| 100 runs | Before | After |
+|---|---|---|
+| Unacknowledged count stuck | 57 | **0** |
+| Watchdog trips | 57 | **0** |
+
+At a typical trip the Viewer was receiving the full 1,053 KB/s while the Host counted 3.2 MB in
+flight, 0 unsent. Two tests cover it: `a_second_ack_for_a_resent_range_leaves_later_acks_working`
+and, through a whole connection, `a_probe_for_delivered_video_does_not_strand_the_unacked_count`
+(60,000 of 123,000 delivered bytes still counted before the fix, 0 after).
+
 ### Live M1 over-the-network 3-codec matrix, `4.50 MP` base-`Apple7` routing, Tier-2 `85 ms` 2-slot overlap fix, `192`-tile M1 Metal `VP8L` post-dissolve offload, double-buffered event-driven Viewer present, and `video_resync_drops` telemetry (2026-12-23)
 
 Apple M4 Pro (`Mac16,11`, 14 cores, 64 GB, macOS 27.3; `uptime` load averages `2.22–3.03` across local 5K digest and encode verification) paired over physical Gigabit/Wi-Fi LAN (`glassact-2` ALPN, `X25519MLKEM768`) with an Apple M1 iMac (8-core M1, 8-core Apple7 GPU, 16 GB; `uptime` load averages `1.85–2.64` across CLI `glassact-bench` verification and live 9-phase GUI sweeps at `2560×1440` `3.69 MP` and `3682×2380` `8.76 MP`), Release `Glass Act Host.app` / `Glass Act Viewer.app` / `glassact-bench` / `gpu-codec-bench` (`perf/apple7-routing-and-viewer-latency` off `a68196a`; zero wire or capability changes, `WireVersion.current = 4` and `GSCC_VERSION = 1` unchanged; Tier-0 5K `photos` 30 f `q = 28` digest `0x0ca7ba4007f4825d` = `3,219,133 B` bit-exact; `0` static `_MTL*` symbols in universal `arm64` + `x86_64` `libglassact_rust.a`; `INV-1..INV-10` and `INV-7` `0` steady-state heap allocations verified across `1,367` Release Swift tests, `43/43` physical-GPU `rust/gpu-codec` tests, and `61/61` `rust/quic` tests):

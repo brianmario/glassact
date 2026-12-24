@@ -125,7 +125,9 @@ impl SendStream {
         if self.stopped {
             return;
         }
-        self.acked.insert(offset, offset + len);
+        // A resent range can be acknowledged twice. A range left below `base` would stay the first
+        // one in `acked` and stop `base` from ever advancing again.
+        self.acked.insert(offset.max(self.base), offset + len);
         if let Some((s, e)) = self.acked.first()
             && s <= self.base
             && e > self.base
@@ -319,6 +321,32 @@ mod tests {
         s.on_acked(0, 60);
         assert_eq!(s.unsent(), 0);
         assert_eq!(s.unacked(), 40);
+    }
+
+    /// A resent range whose original also arrived is acknowledged twice. The second ACK, for bytes
+    /// already below `base`, must not stop later ACKs from advancing it.
+    #[test]
+    fn a_second_ack_for_a_resent_range_leaves_later_acks_working() {
+        let mut s = SendStream::default();
+        s.write(&[3; 300]);
+        for _ in 0..3 {
+            let _ = s.next_chunk(100).unwrap();
+        }
+        s.on_lost(0, 100, false); // a probe resends it
+        let _ = s.next_chunk(100).unwrap();
+        s.on_acked(0, 100);
+        s.on_acked(100, 100);
+        assert_eq!(s.unacked(), 100);
+        s.on_acked(0, 100); // the resent copy's ACK
+        s.on_acked(200, 100);
+        assert_eq!(s.unacked(), 0);
+        // Partly below `base`: only the new part counts.
+        s.write(&[4; 100]);
+        let _ = s.next_chunk(100).unwrap();
+        s.on_acked(250, 100);
+        assert_eq!(s.unacked(), 50);
+        s.on_acked(350, 50);
+        assert_eq!(s.unacked(), 0);
     }
 
     #[test]
