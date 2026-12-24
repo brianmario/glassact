@@ -444,12 +444,20 @@ public enum HostDialPlan {
         return candidates[idx]
     }
 
+    /// Runs `work` after `seconds`, unless it was cancelled by then.
+    public typealias TimerFn = @Sendable (_ seconds: Double, _ work: DispatchWorkItem) -> Void
+
+    public static let dispatchTimer: TimerFn = { seconds, work in
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
     /// Races multiple candidate endpoints with a 150 ms direct-LAN head-start using 1-RTT
     /// full-MTU (`1,200 B`) `SignInClient(.query)` probes before opening the session transport,
     /// staggering secondary LAN candidates and cancelling losing in-flight probes and timers as
     /// soon as a winner finishes (or when the returned cancellation closure is invoked).
     /// Falls back cleanly to `candidates[fallbackIndex]` if the Host is an older pre-`26.12.7`
     /// build without `glassact-signin` or if all preflight probes time out (§12).
+    /// `schedule` runs the stagger and head-start timers; tests pass a clock they advance by hand.
     @discardableResult
     public static func selectBestCandidate(
         candidates: [Candidate],
@@ -460,6 +468,7 @@ public enum HostDialPlan {
         probeTimeoutSeconds: Double = 1.4,
         probe: EndpointProbeFn? = nil,
         cancellableProbe: CancellableEndpointProbeFn? = nil,
+        schedule: @escaping TimerFn = HostDialPlan.dispatchTimer,
         completion: @escaping @MainActor (SelectOutcome) -> Void
     ) -> (@Sendable () -> Void) {
         guard let fallback = candidate(forAttempt: fallbackAttempt, in: candidates) else {
@@ -537,7 +546,6 @@ public enum HostDialPlan {
             lanTotal: lanCandidates.count,
             primaryTailscaleTotal: primaryTailscaleCandidates.count
         )
-        let timerQueue = DispatchQueue.global(qos: .userInitiated)
 
         @Sendable func launch(_ cand: Candidate) {
             let probeID: Int? = state.lock.withLock {
@@ -664,7 +672,7 @@ public enum HostDialPlan {
                 launchNextStaggeredLAN()
             }
             state.lanStaggerWork = work
-            timerQueue.asyncAfter(deadline: .now() + lanStaggerSeconds, execute: work)
+            schedule(lanStaggerSeconds, work)
         }
 
         @Sendable func launchNextStaggeredLAN() {
@@ -720,7 +728,7 @@ public enum HostDialPlan {
                         launchTailscaleIPv6IfNeeded()
                     }
                     state.tailscaleIPv6Work = work
-                    timerQueue.asyncAfter(deadline: .now() + tailscaleIPv6DelaySeconds, execute: work)
+                    schedule(tailscaleIPv6DelaySeconds, work)
                 }
             } else {
                 for cand in tailscaleCandidates {
@@ -745,7 +753,7 @@ public enum HostDialPlan {
                     launchTailscaleIfNeeded()
                 }
                 state.tailscaleWork = work
-                timerQueue.asyncAfter(deadline: .now() + lanHeadStartSeconds, execute: work)
+                schedule(lanHeadStartSeconds, work)
             }
         } else {
             launchTailscaleIfNeeded()
