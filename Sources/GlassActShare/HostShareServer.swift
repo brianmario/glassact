@@ -2125,6 +2125,18 @@ public final class HostShareServer: @unchecked Sendable {
                 self.handleInboundDiagnosticsBundleOnEncodeQueue(requestID: requestID, files: files, engine: engine)
             }
         }
+        engine.onVideoRecovery = { [weak self] r in
+            let what = switch r.action {
+            case .restart: "restarted at the rate the link has proven"
+            case .compactSync: "restarted small for a thin link"
+            case .tiles: "falling back to tiles"
+            }
+            let line = "video stalled — \(what) (\(VideoCodec.name(r.codec)), \(r.elapsedUS / 1_000) ms, "
+                + "\(r.offeredBytes / 1_000) KB offered, \(r.inFlightBytes / 1_000) KB unacked, "
+                + "\(r.backlogBytes / 1_000) KB unsent, rtt \(r.rttUS / 1_000)/\(r.minRTTUS / 1_000) ms, "
+                + "drained \(r.drainedRate / 1_000) KB/s, proven \(r.provenRate / 1_000) KB/s)"
+            DispatchQueue.main.async { self?.emitStatus(line) }
+        }
         engine.onVideoEncoderStalled = { [weak self] codec, continues in
             let name = VideoCodec.name(codec)
             DispatchQueue.main.async {

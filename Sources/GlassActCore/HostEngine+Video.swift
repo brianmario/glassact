@@ -2746,14 +2746,34 @@ extension HostEngine {
             && UInt64(remainingFromInitialFlight) &* 1_000_000 <= UInt64(measuredDrainBps) &* Self.videoDeliveryFinishGraceUS
         guard !nearlyDone else { return }
 
-        if videoRecoveryRung == 0, transport.canAbortVideoStream {
-            recoverVideoRung1(measuredDrainBps: measuredDrainBps, nowUS: nowUS)
-        } else {
+        // What drained during a stall says nothing about the link when a LAN path carried
+        // far more within the last minute: restart there at a rate the path has proven.
+        let provenBps = restartsStalledVideo && isLowRTTLANPath
+            ? linkEstimate.provenBytesPerSecond(nowUS: nowUS, sinceUS: lastVideoAbortUS) : 0
+        let action: VideoRecovery.Action = videoRecoveryRung != 0 || !transport.canAbortVideoStream ? .tiles
+            : provenBps >= Self.videoStallRestartMinBytesPerSecond ? .restart : .compactSync
+        var recovery = VideoRecovery(
+            action: action, codec: regionSlots[0].codec, elapsedUS: elapsedUS,
+            offeredBytes: totalOffered, inFlightBytes: inFlight, backlogBytes: transport.videoBacklogBytes,
+            rttUS: transport.transportRTT?.smoothedUS ?? srttUS, minRTTUS: baseRTTUS,
+            drainedRate: measuredDrainBps, provenRate: provenBps)
+        lastVideoAbortUS = max(nowUS, 1)
+        switch action {
+        case .restart:
+            recoverVideoRung1(measuredDrainBps: max(measuredDrainBps, provenBps / 2), compact: false, nowUS: nowUS)
+        case .compactSync:
+            recoverVideoRung1(measuredDrainBps: measuredDrainBps, compact: true, nowUS: nowUS)
+        case .tiles:
             recoverVideoRung2(measuredDrainBps: measuredDrainBps, nowUS: nowUS)
         }
+        // (no encoder started on the replacement stream)
+        if videoRecoveryRung == 2 { recovery.action = .tiles }
+        onVideoRecovery?(recovery)
     }
 
-    private func recoverVideoRung1(measuredDrainBps: Int, nowUS: UInt64) {
+    /// `compact` false: a stall on a proven path (`VideoRecovery.Action.restart`). The stream
+    /// restarts at Rung 0 with an ordinary sync frame.
+    private func recoverVideoRung1(measuredDrainBps: Int, compact: Bool, nowUS: UInt64) {
         guard let factory = videoEncoderFactory, regionPixels != nil else {
             recoverVideoRung2(measuredDrainBps: measuredDrainBps, nowUS: nowUS)
             return
@@ -2772,7 +2792,7 @@ extension HostEngine {
         }
         let drainEstimate = max(measuredDrainBps, linkCapacityBytesPerSecond)
         let previousRung = videoRecoveryRung
-        videoRecoveryRung = 1
+        if compact { videoRecoveryRung = 1 }
         var candidates = allowedVideoCodecs
         videoRecoveryRung = previousRung
         let preferThinCompactOverHEVC = hostIsBaseApple7GPU
@@ -2806,8 +2826,12 @@ extension HostEngine {
             return
         }
 
-        stats.videoRung1Recoveries += 1
-        videoRecoveryRung = 1
+        if compact {
+            stats.videoRung1Recoveries += 1
+            videoRecoveryRung = 1
+        } else {
+            stats.videoStallRestarts += 1
+        }
         videoRung1FramesSentAtEntry = stats.videoFramesSent
         regionInitialSyncDrained = false
         regionFormedAtUS = nowUS
@@ -2830,11 +2854,11 @@ extension HostEngine {
 
         regionSlots[0].codec = s.codec
         updateVideoRateBounds()
-        videoRate.clampToMeasuredDrain(bytesPerSecond: drainEstimate, nowUS: nowUS)
+        videoRate.clampToMeasuredDrain(bytesPerSecond: drainEstimate, nowUS: nowUS, restoring: !compact)
         governor.clampToMeasuredDrain(bytesPerSecond: drainEstimate, nowUS: nowUS)
 
         beginRegionStream(slotIndex: 0, encoder: s.encoder, codec: s.codec, nowUS: nowUS)
-        s.encoder.setCompactSyncRecovery(true)
+        if compact { s.encoder.setCompactSyncRecovery(true) }
         applyBitrateCaps()
         regionLastChangeUS = nowUS
         regionQuietTicks = 0

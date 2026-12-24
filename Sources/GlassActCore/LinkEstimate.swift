@@ -32,7 +32,8 @@ struct LinkEstimate {
 
     /// `atUS`: when it reached the host (the host's clock).
     private struct Report { var tUS: UInt64 = 0, atUS: UInt64 = 0, bytes: UInt64 = 0, queued = false }
-    private struct Sample { var atUS: UInt64 = 0, rate = 0, queued = false }
+    /// `fromUS`: when the span's first report reached the host.
+    private struct Sample { var fromUS: UInt64 = 0, atUS: UInt64 = 0, rate = 0, queued = false }
 
     /// Recent reports, oldest overwritten.
     private var reportsRing = [Report](repeating: Report(), count: 16)
@@ -70,7 +71,7 @@ struct LinkEstimate {
         guard let base, bytes >= base.bytes else { return }
         let rate = Int((bytes - base.bytes) &* 1_000_000 / (viewerTUS - base.tUS))
         let spanQueued = queued && base.queued && base.atUS >= limitedSinceUS
-        samples[next] = Sample(atUS: max(nowUS, 1), rate: rate, queued: spanQueued)
+        samples[next] = Sample(fromUS: base.atUS, atUS: max(nowUS, 1), rate: rate, queued: spanQueued)
         next = (next + 1) % samples.count
         if spanQueued { queuedSamples += 1 }
     }
@@ -79,6 +80,11 @@ struct LinkEstimate {
     func deliveredBytesPerSecond(nowUS: UInt64) -> Int {
         maxRate(nowUS: nowUS, window: Self.shortWindowUS, queuedOnly: false)
     }
+    /// The most the path delivered over the long window, in spans that began at or after `sinceUS`:
+    /// long, so a quiet minute's reading before a burst doesn't forget what the path carried.
+    func provenBytesPerSecond(nowUS: UInt64, sinceUS: UInt64) -> Int {
+        maxRate(nowUS: nowUS, window: Self.longWindowUS, queuedOnly: false, sinceUS: sinceUS)
+    }
     func capacityBytesPerSecond(nowUS: UInt64) -> Int {
         maxRate(nowUS: nowUS, window: Self.longWindowUS, queuedOnly: true)
     }
@@ -86,9 +92,10 @@ struct LinkEstimate {
         maxRate(nowUS: nowUS, window: Self.shortWindowUS, queuedOnly: true)
     }
 
-    private func maxRate(nowUS: UInt64, window: UInt64, queuedOnly: Bool) -> Int {
+    private func maxRate(nowUS: UInt64, window: UInt64, queuedOnly: Bool, sinceUS: UInt64 = 0) -> Int {
         var best = 0
-        for s in samples where s.atUS != 0 && s.atUS <= nowUS && nowUS - s.atUS <= window && (s.queued || !queuedOnly) {
+        for s in samples where s.atUS != 0 && s.atUS <= nowUS && nowUS - s.atUS <= window
+            && s.fromUS >= sinceUS && (s.queued || !queuedOnly) {
             best = max(best, s.rate)
         }
         return best
