@@ -25,7 +25,7 @@ import GlassActTestSupport
     /// and inter frame byte sizes so delivery time-budget transitions are exact and fast.
     private final class SizedVideoEncoder: VideoRegionEncoder {
         static let magic: UInt8 = 0xA7
-        let codecID: UInt8 = VideoCodec.av1
+        let codecID: UInt8
         let normalSyncBytes: Int
         let compactSyncBytes: Int
         let interBytes: Int
@@ -36,7 +36,8 @@ import GlassActTestSupport
         private(set) var compactSyncCount = 0
         private(set) var lastBitrateCap: Int?
 
-        init(normalSyncBytes: Int, compactSyncBytes: Int, interBytes: Int = 1_500) {
+        init(normalSyncBytes: Int, compactSyncBytes: Int, interBytes: Int = 1_500, codecID: UInt8 = VideoCodec.av1) {
+            self.codecID = codecID
             self.normalSyncBytes = normalSyncBytes
             self.compactSyncBytes = compactSyncBytes
             self.interBytes = interBytes
@@ -342,7 +343,8 @@ import GlassActTestSupport
     }
 
     /// A 24 Mbit/s LAN that stops carrying video for ~2 s mid-session.
-    private func stalledLAN() -> (h: Harness, encoders: () -> [SizedVideoEncoder], recoveries: () -> [HostEngine.VideoRecovery]) {
+    private func stalledLAN(width: Int = 384, height: Int = 384, baseApple7: Bool = false,
+                            codecs: [UInt8] = [VideoCodec.av1]) -> (h: Harness, encoders: () -> [SizedVideoEncoder], recoveries: () -> [HostEngine.VideoRecovery]) {
         final class Log { var encoders: [SizedVideoEncoder] = []; var recoveries: [HostEngine.VideoRecovery] = [] }
         let log = Log()
         var faults = FaultConfig()
@@ -350,17 +352,19 @@ import GlassActTestSupport
         faults.latencyMaxUS = 2_000
         faults.seed = 7
         let h = Harness(
-            width: 384, height: 384, faults: faults, video: true,
-            hostCodecs: [VideoCodec.av1], viewerCodecs: [VideoCodec.av1],
+            width: width, height: height, faults: faults, video: true,
+            hostCodecs: codecs, viewerCodecs: codecs,
             encoderFactory: { codec in
-                guard codec == VideoCodec.av1 else { return nil }
-                let enc = SizedVideoEncoder(normalSyncBytes: 120_000, compactSyncBytes: 14_000, interBytes: 25_000)
+                guard codecs.contains(codec) else { return nil }
+                let enc = SizedVideoEncoder(normalSyncBytes: 120_000, compactSyncBytes: 14_000, interBytes: 25_000,
+                                            codecID: codec)
                 log.encoders.append(enc)
                 return enc
             },
             decoderFactory: { SizedVideoDecoder() },
             hostAV1FromGlassAct: true, sendClock: true)
         h.host.crispLANMotionGating = false
+        h.host.hostIsBaseApple7GPU = baseApple7
         h.host.onVideoRecovery = { log.recoveries.append($0) }
         h.link.bottleneck = .init(bytesPerSecond: 3_000_000, bufferBytes: 150_000)
         return (h, { log.encoders }, { log.recoveries })
@@ -399,6 +403,32 @@ import GlassActTestSupport
         #expect(h.viewer.stats.videoFramesApplied > applied)
         #expect(recoveries().count == 1)
         #expect(h.settle(maxSimMS: 20_000))
+    }
+
+    /// Reading quietly for longer than the short window must not forget what the path carried.
+    @Test func stallAfterAQuietSpellStillRestarts() throws {
+        let (h, _, recoveries) = stalledLAN()
+        move(h, frames: 240, phase: 1)
+        h.run(untilUS: h.now + 20_000_000)
+        h.link.bottleneck = .init(bytesPerSecond: 5_000, bufferBytes: 150_000)
+        move(h, frames: 240, phase: 300, until: { !recoveries().isEmpty })
+        #expect(try #require(recoveries().first).action == .restart)
+    }
+
+    /// A base M1 on hardware HEVC keeps it through a stall (the compact rung swaps it for GSC4,
+    /// and nothing brings HEVC back).
+    @Test(arguments: [true, false]) func baseApple7KeepsHEVCThroughAStallOnAProvenLAN(restarts: Bool) throws {
+        let (h, _, recoveries) = stalledLAN(width: 2240, height: 2048, baseApple7: true,
+                                            codecs: [VideoCodec.gsc4, VideoCodec.hevc])
+        h.host.restartsStalledVideo = restarts
+        // Fast enough that nothing queues: no capacity reading, as on the live Mac.
+        h.link.bottleneck = .init(bytesPerSecond: 60_000_000, bufferBytes: 1_000_000)
+        move(h, frames: 240, phase: 1)
+        #expect(h.host.activeVideoCodec == VideoCodec.hevc && h.host.linkCapacityBytesPerSecond == 0)
+        h.link.bottleneck = .init(bytesPerSecond: 20_000, bufferBytes: 3_000)
+        move(h, frames: 240, phase: 300, until: { !recoveries().isEmpty })
+        #expect(try #require(recoveries().first).codec == VideoCodec.hevc)
+        #expect(h.host.activeVideoCodec == (restarts ? VideoCodec.hevc : VideoCodec.gsc4))
     }
 
     /// A LAN that stays thin proves nothing after the restart: the compact rung follows.

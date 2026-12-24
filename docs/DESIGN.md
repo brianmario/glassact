@@ -1610,7 +1610,7 @@ first negotiated codec whose encoder starts; START carries its id.
   (`videoBacklogBytes == 0`) app-limited sparse `< 125 KB/s` UI streaming or
   uncongested `< 10 ms` `minRTT` LANs (`srtt < minRTT + 30 ms`):
   - **Stall restart (proven LAN):** on a `< 10 ms` path whose `RECEIVED` reports
-    show `≥ 6 Mbit/s` delivered within the last `10 s` and since the last abort,
+    show `≥ 6 Mbit/s` delivered within the last `60 s` and since the last abort,
     the flight stalled on a link that isn't thin. The host truncates the stream
     and restarts the same codec at Rung 0 with an ordinary sync frame, setting
     `VideoRateController` and clamping `SendGovernor` to half the proven rate

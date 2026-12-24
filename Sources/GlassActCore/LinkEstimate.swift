@@ -80,9 +80,10 @@ struct LinkEstimate {
     func deliveredBytesPerSecond(nowUS: UInt64) -> Int {
         maxRate(nowUS: nowUS, window: Self.shortWindowUS, queuedOnly: false)
     }
-    /// `deliveredBytesPerSecond` over spans that began at or after `sinceUS` only.
-    func deliveredBytesPerSecond(nowUS: UInt64, sinceUS: UInt64) -> Int {
-        maxRate(nowUS: nowUS, window: Self.shortWindowUS, queuedOnly: false, sinceUS: sinceUS)
+    /// The most the path delivered over the long window, in spans that began at or after `sinceUS`:
+    /// long, so a quiet minute's reading before a burst doesn't forget what the path carried.
+    func provenBytesPerSecond(nowUS: UInt64, sinceUS: UInt64) -> Int {
+        maxRate(nowUS: nowUS, window: Self.longWindowUS, queuedOnly: false, sinceUS: sinceUS)
     }
     func capacityBytesPerSecond(nowUS: UInt64) -> Int {
         maxRate(nowUS: nowUS, window: Self.longWindowUS, queuedOnly: true)

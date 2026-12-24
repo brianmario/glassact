@@ -494,23 +494,25 @@ Apple M4 Pro, macOS 27.3, load average 3.6. When a video flight blew its deliver
 (DESIGN §4.6), Rung 1 took what drained *during the stall* for the link's rate, so a LAN that
 had carried tens of Mbit/s a moment earlier came back with a tiny low-colour sync frame and a
 rate clamped to near zero, then sharpened slowly. On a `< 10 ms` path that delivered
-`≥ 6 Mbit/s` since the last abort, the Host now restarts the same codec with an ordinary sync
+`≥ 6 Mbit/s` within the last minute and since the last abort, the Host now restarts the same codec with an ordinary sync
 frame at half the proven rate. A second stall with nothing proven in between still takes Rung 1.
 
 `replay --mode loop --video vt --frames 240 --latency 1-2 --link-mbit 24 --link-buffer-ms 50
 --fault-stall 60,2200` on `photos` (5K). The new `--fault-stall n,ms` drops the link to
 32 kbit/s for `ms` once `n` frames are sent; `--no-stall-restart` is the old behaviour.
 
-| One 2.2 s stall | Before (`--no-stall-restart`) | After |
-|---|---|---|
-| Response at 1.5 s | compact sync | restart |
-| Video cap within the next second | `0.26 Mbit/s` | **`5.97 Mbit/s`** |
-| Mean PSNR of scored frames | `34.36 dB` | **`38.76 dB`** |
-| SSIM mean (min) | `0.9374` (`0.9009`) | **`0.9742` (`0.9637`)** |
-| Video frames sent | `154` | `118` |
-| Video bytes | `7.66 MB` | `13.91 MB` |
+| | No stall | 2.2 s stall, before (`--no-stall-restart`) | 2.2 s stall, after |
+|---|---|---|---|
+| Response at 1.5 s | none | compact sync | restart |
+| Video cap within the next second | none needed | `0.26 Mbit/s` | **`5.97 Mbit/s`** |
+| Mean PSNR of scored frames | `38.24 dB` | `34.36 dB` | **`38.76 dB`** |
+| SSIM mean (min) | `0.9729` (`0.9602`) | `0.9374` (`0.9009`) | **`0.9742` (`0.9637`)** |
+| Video frames sent | `195` | `154` | `118` |
+| Video bytes | `15.38 MB` | `7.66 MB` | `13.91 MB` |
 
-The cost is frame rate and bytes: 23 % fewer frames, each at the quality the link can carry.
+After a stall, quality and bytes now stay near the unstalled session's. The cost is frame rate:
+23 % fewer frames than the old recovery sent at its low quality. At 200 kbit/s the two
+behaviours are identical (compact sync, then tiles).
 What stalled the flight on the live Mac isn't known yet, so this changes the recovery, not the
 stall. The Host's log now has a line with the readings each time a budget is blown.
 

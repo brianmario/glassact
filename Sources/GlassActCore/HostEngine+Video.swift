@@ -2747,16 +2747,16 @@ extension HostEngine {
         guard !nearlyDone else { return }
 
         // What drained during a stall says nothing about the link when a LAN path carried
-        // far more moments ago: restart there at a rate the path has proven.
+        // far more within the last minute: restart there at a rate the path has proven.
         let provenBps = restartsStalledVideo && isLowRTTLANPath
-            ? linkEstimate.deliveredBytesPerSecond(nowUS: nowUS, sinceUS: lastVideoAbortUS) : 0
+            ? linkEstimate.provenBytesPerSecond(nowUS: nowUS, sinceUS: lastVideoAbortUS) : 0
         let action: VideoRecovery.Action = videoRecoveryRung != 0 || !transport.canAbortVideoStream ? .tiles
             : provenBps >= Self.videoStallRestartMinBytesPerSecond ? .restart : .compactSync
-        onVideoRecovery?(VideoRecovery(
+        var recovery = VideoRecovery(
             action: action, codec: regionSlots[0].codec, elapsedUS: elapsedUS,
             offeredBytes: totalOffered, inFlightBytes: inFlight, backlogBytes: transport.videoBacklogBytes,
             rttUS: transport.transportRTT?.smoothedUS ?? srttUS, minRTTUS: baseRTTUS,
-            drainedRate: measuredDrainBps, provenRate: provenBps))
+            drainedRate: measuredDrainBps, provenRate: provenBps)
         lastVideoAbortUS = max(nowUS, 1)
         switch action {
         case .restart:
@@ -2766,6 +2766,9 @@ extension HostEngine {
         case .tiles:
             recoverVideoRung2(measuredDrainBps: measuredDrainBps, nowUS: nowUS)
         }
+        // (no encoder started on the replacement stream)
+        if videoRecoveryRung == 2 { recovery.action = .tiles }
+        onVideoRecovery?(recovery)
     }
 
     /// `compact` false: a stall on a proven path (`VideoRecovery.Action.restart`). The stream
