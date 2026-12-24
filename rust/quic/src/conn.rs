@@ -236,7 +236,7 @@ struct CloseFrame {
 }
 
 pub struct Connection<C = NewReno> {
-    role: Role,
+    pub(crate) role: Role,
     local_cid: Cid,
     tx_cid: Cid,
     client_initial_dcid: Cid,

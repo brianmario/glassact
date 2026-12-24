@@ -502,7 +502,8 @@ ACK that is already below `base`.
 
 Simulated (virtual time, seeds 1 to 20): 1.05 MB/s of video in 27 frames a second over a clean
 100 Mbit/s path of 3 ms minimum and 5 to 7 ms typical round trip, with a 40, 60 or 95 ms spike of
-100 to 400 ms at 5 s and again at 8 s, and the watchdog's own arithmetic beside it.
+100 to 400 ms at 5 s and again at 8 s, beside a port of the watchdog's arithmetic
+(`cargo test --release --manifest-path rust/quic/Cargo.toml round_trip_spikes -- --nocapture`).
 
 | 100 runs | Before | After |
 |---|---|---|
@@ -510,7 +511,7 @@ Simulated (virtual time, seeds 1 to 20): 1.05 MB/s of video in 27 frames a secon
 | Watchdog trips | 57 | **0** |
 
 At a typical trip the Viewer was receiving the full 1,053 KB/s while the Host counted 3.2 MB in
-flight, 0 unsent. Two tests cover it: `a_second_ack_for_a_resent_range_leaves_later_acks_working`
+flight, 0 unsent. Two more tests cover it: `a_second_ack_for_a_resent_range_leaves_later_acks_working`
 and, through a whole connection, `a_probe_for_delivered_video_does_not_strand_the_unacked_count`
 (60,000 of 123,000 delivered bytes still counted before the fix, 0 after).
 

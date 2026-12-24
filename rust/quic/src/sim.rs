@@ -5,7 +5,7 @@
 //! The link is the relay's: a fixed one-way delay and independent random loss each way, no rate
 //! limit, unless `bottleneck` gives one (a FIFO with a byte budget that drops when full).
 
-use crate::conn::{Connection, Keys, Stats};
+use crate::conn::{Connection, Keys, Stats, VIDEO};
 use crate::crypto::aes::NoHardware;
 use crate::crypto::hkdf;
 use crate::protect::PacketKey;
@@ -296,6 +296,191 @@ fn run_with<C: Controller>(cfg: &Config, cc: impl Fn() -> C) -> Report {
     report
 }
 
+/// One stretch of a path whose round trip changes: from `from_us` on, each packet takes a one-way
+/// delay drawn from `delay_us` (order is kept, as on Wi-Fi).
+#[derive(Clone, Copy, Debug)]
+pub struct Phase {
+    pub from_us: u64,
+    pub delay_us: (u64, u64),
+}
+
+/// A video stream Host → Viewer over a path whose round trip changes, with room to spare.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoConfig<'a> {
+    pub seed: u64,
+    pub loss: f64,
+    pub max_packet: usize,
+    pub frame_bytes: usize,
+    pub frame_us: u64,
+    pub link_bytes_s: u64,
+    pub end_us: u64,
+    pub phases: &'a [Phase],
+    /// The Host withholds a frame while this much is unsent (`VideoRateController.frameGate`).
+    pub gate_bytes: u64,
+}
+
+/// When the Host's delivery watchdog (`HostEngine.checkVideoDeliveryBudget`, Rung 0) would have
+/// called the stream stalled.
+#[derive(Clone, Copy, Debug)]
+pub struct Trip {
+    pub at_us: u64,
+    pub drained_bytes_s: u64,
+    pub in_flight: u64,
+    pub unsent: u64,
+    pub srtt_us: u64,
+    pub cwnd: u64,
+}
+
+/// A port of the watchdog's flight tracking (`HostEngine+Video.swift`), Rung 0 only.
+#[derive(Default)]
+struct Flight {
+    start: Option<u64>,
+    target: u64,
+    after: u64,
+}
+
+impl Flight {
+    fn sent(&mut self, now: u64, before: u64, n: u64) {
+        match self.start {
+            Some(s) if before > 0 && now - s < 50_000 => self.target += n,
+            Some(_) if before > 0 => self.after += n,
+            _ => (self.start, self.target, self.after) = (Some(now), before + n, 0),
+        }
+    }
+
+    /// Drained bytes per second if the budget is blown now.
+    fn check(&mut self, now: u64, in_flight: u64, unsent: u64, srtt: u64, min_rtt: u64) -> Option<u64> {
+        let start = self.start?;
+        if in_flight <= self.after {
+            *self = Flight::default();
+            if in_flight > 0 {
+                (self.start, self.target) = (Some(now), in_flight);
+            }
+            return None;
+        }
+        let elapsed = now - start;
+        let budget = (1_200_000 + 2 * min_rtt).clamp(1_500_000, 3_000_000);
+        if elapsed < budget {
+            return None;
+        }
+        let drained = in_flight.max(self.target + self.after) - in_flight;
+        let left = self.target.saturating_sub(drained);
+        let rate = drained * 1_000_000 / elapsed;
+        let lan_quiet = unsent.saturating_sub(self.after) < 65_536 && min_rtt < 10_000 && srtt < min_rtt + 30_000;
+        let nearly_done = rate > 0 && elapsed < budget * 2 && left * 1_000_000 <= rate * 650_000;
+        (rate < 125_000 && left >= 16_384 && !lan_quiet && !nearly_done).then_some(rate)
+    }
+}
+
+/// What happened in one second of `run_video`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VideoSecond {
+    pub offered: u64,
+    pub delivered: u64,
+    /// The most video written but not acknowledged.
+    pub max_unacked: u64,
+    pub min_cwnd: u64,
+    pub srtt_us: u64,
+}
+
+pub fn run_video<C: Controller>(cfg: &VideoConfig, cc: impl Fn() -> C) -> (Vec<VideoSecond>, Option<Trip>, String) {
+    let (hk, vk) = test_keys(b"sim video").expect("AES instructions");
+    let mut host = Connection::with_controller(hk, cfg.max_packet, cc());
+    let mut viewer = Connection::with_controller(vk, cfg.max_packet, cc());
+    viewer.role = crate::tls::Role::Client; // the video stream is the server's to open
+    let threshold = (cfg.loss * u64::MAX as f64) as u64;
+    let (mut down, mut up) = (VecDeque::new(), VecDeque::new());
+    let mut rng = Rng(cfg.seed);
+    let mut busy_until = 0u64;
+    let frame = vec![0x5au8; cfg.frame_bytes];
+    let mut buf = [0u8; 1500];
+    let mut seconds = vec![
+        VideoSecond {
+            min_cwnd: u64::MAX,
+            ..Default::default()
+        };
+        (cfg.end_us / 1_000_000) as usize
+    ];
+    let (mut now, mut next_frame) = (0u64, 0u64);
+    let (mut flight, mut trip) = (Flight::default(), None);
+    while now < cfg.end_us {
+        let sec = &mut seconds[(now / 1_000_000) as usize];
+        if now >= next_frame {
+            if host.stream_unsent(VIDEO) < cfg.gate_bytes {
+                flight.sent(now, host.video_unacked(), frame.len() as u64);
+                host.write_video(&frame);
+                sec.offered += frame.len() as u64;
+            }
+            next_frame += cfg.frame_us;
+        }
+        while down.front().is_some_and(|p: &(u64, Vec<u8>)| p.0 <= now) {
+            viewer.recv(now, &mut down.pop_front().unwrap().1);
+        }
+        while up.front().is_some_and(|p: &(u64, Vec<u8>)| p.0 <= now) {
+            host.recv(now, &mut up.pop_front().unwrap().1);
+        }
+        let n = viewer.video_readable().len();
+        viewer.consume_video(n);
+        sec.delivered += n as u64;
+        let phase = cfg
+            .phases
+            .iter()
+            .rev()
+            .find(|p| p.from_us <= now)
+            .expect("a phase from 0");
+        for down_link in [true, false] {
+            let (c, q) = if down_link {
+                (&mut host, &mut down)
+            } else {
+                (&mut viewer, &mut up)
+            };
+            if c.timeout().is_some_and(|t| t <= now) {
+                c.on_timeout(now);
+            }
+            while let Some(n) = c.poll_transmit(now, &mut buf[..cfg.max_packet]) {
+                if rng.next() < threshold {
+                    continue;
+                }
+                let (lo, hi) = phase.delay_us;
+                let mut at = now + lo + rng.next() % (hi - lo + 1);
+                if down_link {
+                    busy_until = busy_until.max(now) + n as u64 * 1_000_000 / cfg.link_bytes_s;
+                    at = at.max(busy_until + lo);
+                }
+                at = at.max(q.back().map_or(0, |p| p.0));
+                q.push_back((at, buf[..n].to_vec()));
+            }
+        }
+        let (in_flight, unsent, srtt) = (host.video_unacked(), host.stream_unsent(VIDEO), host.rec.smoothed_rtt);
+        if let Some(rate) = flight.check(now, in_flight, unsent, srtt, host.rec.min_rtt)
+            && trip.is_none()
+        {
+            trip = Some(Trip {
+                at_us: now,
+                drained_bytes_s: rate,
+                in_flight,
+                unsent,
+                srtt_us: srtt,
+                cwnd: host.rec.cc.window(),
+            });
+        }
+        sec.max_unacked = sec.max_unacked.max(host.video_unacked());
+        sec.min_cwnd = sec.min_cwnd.min(host.rec.cc.window());
+        sec.srtt_us = host.rec.smoothed_rtt;
+        let next = [
+            down.front().map(|p| p.0),
+            up.front().map(|p| p.0),
+            host.timeout(),
+            viewer.timeout(),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(next_frame, u64::min);
+        now = next.max(now + 1);
+    }
+    (seconds, trip, host.rec.cc.describe())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +612,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Wi-Fi with room to spare and two short round-trip spikes, each past the probe timeout. The
+    /// Host probes for video the Viewer already has; that must not leave the stream's
+    /// unacknowledged count stuck, nor make the delivery watchdog call a stall.
+    #[test]
+    fn round_trip_spikes_do_not_look_like_stalled_video() {
+        let phase = |from_ms: u64, lo_ms: u64, hi_ms: u64| Phase {
+            from_us: from_ms * 1000,
+            delay_us: (lo_ms * 500, hi_ms * 500),
+        };
+        let (mut runs, mut stuck, mut trips) = (0, 0, 0);
+        for seed in 1..=20 {
+            for (spike_ms, len_ms) in [(40, 100), (60, 100), (95, 100), (95, 200), (95, 400)] {
+                let phases = [
+                    phase(0, 3, 4),
+                    phase(1000, 5, 7),
+                    phase(5000, spike_ms, spike_ms),
+                    phase(5000 + len_ms, 5, 7),
+                    phase(8000, spike_ms, spike_ms),
+                    phase(8000 + len_ms, 5, 7),
+                ];
+                let (seconds, trip, _) = run_video(
+                    &VideoConfig {
+                        seed,
+                        loss: 0.0,
+                        max_packet: 1452,
+                        frame_bytes: 39_000,
+                        frame_us: 37_037,
+                        link_bytes_s: 12_500_000,
+                        end_us: 12_000_000,
+                        phases: &phases,
+                        gate_bytes: 256 * 1024,
+                    },
+                    || DeliveryRate::new(1452),
+                );
+                runs += 1;
+                stuck += (seconds[7].max_unacked > 1_000_000) as u32;
+                trips += trip.is_some() as u32;
+            }
+        }
+        eprintln!("{runs} runs: unacked count stuck in {stuck}, watchdog trips in {trips}");
+        assert_eq!((stuck, trips), (0, 0));
     }
 
     #[test]
