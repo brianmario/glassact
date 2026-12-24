@@ -491,7 +491,7 @@ which.
 ### A probe for delivered video left the Host counting every later byte as undelivered (2026-12-24)
 
 `SendStream::on_acked` (`rust/quic`) kept a stream's unacknowledged count wrong for good after one
-unlucky probe. When the round trip jumps past the probe timeout (roughly SRTT + 25 ms and up), the
+unlucky probe. When the round trip jumps far enough past the probe timeout, the
 Host resends video the Viewer already has, and both copies are acknowledged. The second ACK put a
 range below the stream's `base` into the acknowledged set, where it stayed the first range, and
 only the first range can advance `base`. From then on `unacked` grew with everything sent, and the
@@ -510,7 +510,14 @@ Simulated (virtual time, seeds 1 to 20): 1.05 MB/s of video in 27 frames a secon
 | Unacknowledged count stuck | 57 | **0** |
 | Watchdog trips | 57 | **0** |
 
-At a typical trip the Viewer was receiving the full 1,053 KB/s while the Host counted 3.2 MB in
+Every failing run had the 95 ms spike; none failed at 40 or 60 ms. In a separate sweep of 100 ms
+long spikes the count first stuck at 65 ms (4 of 20 seeds) and did in 19 of 20 from 70 ms up.
+
+**Not reproduced on hardware.** Ten minutes of the unfixed QUIC code from an Apple M1 iMac over
+Wi-Fi, at the same video rate, fired the probe timer 50 times and never stuck the count. The
+largest round trip measured beside it was about 61 ms, below the simulated threshold.
+
+At one trip the Viewer was receiving the full 1,053 KB/s while the Host counted 3.2 MB in
 flight, 0 unsent. Two more tests cover it: `a_second_ack_for_a_resent_range_leaves_later_acks_working`
 and, through a whole connection, `a_probe_for_delivered_video_does_not_strand_the_unacked_count`
 (60,000 of 123,000 delivered bytes still counted before the fix, 0 after).
