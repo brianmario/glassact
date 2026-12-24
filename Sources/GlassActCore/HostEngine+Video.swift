@@ -162,7 +162,7 @@ extension HostEngine {
         }
     }
 
-    /// True when this Host runs on a base `Apple7` GPU (`7/8`-core M1) above 5K
+    /// True when this Host runs on a base `Apple7` GPU (`7/8`-core M1) at or above `4.50 MP`
     /// (`>= baseApple7HEVCPreferredPixels`) or after `GSC4` refused/stepped down on this grid
     /// (`gsc4UnavailableForCurrentGrid`), with hardware `HEVC` negotiated outside the ultra-thin regime.
     var prefersHardwareHEVCForBaseApple7: Bool {
@@ -487,7 +487,7 @@ extension HostEngine {
         updateRung2Suppression(nowUS: nowUS)
         guard videoSuppressedUntilUS == 0 || nowUS >= videoSuppressedUntilUS else { return }
         if gsc4UnavailableForCurrentGrid,
-           !hostIsBaseApple7GPU,
+           (!hostIsBaseApple7GPU || (grid.width & ~1) * (grid.height & ~1) < Self.baseApple7HEVCPreferredPixels),
            gsc4StepDownAtUS != 0,
            Self.elapsedUS(nowUS, since: gsc4StepDownAtUS) >= Self.gsc4StepDownCooldownUS {
             gsc4UnavailableForCurrentGrid = false

@@ -1640,6 +1640,7 @@ struct GSCMetalEncoderAndLoopTests {
             #expect(viewer.stats.videoDecoderStalls == 1)
             #expect(viewer.stats.videoSyncRequests == 1)
             #expect(viewer.stats.videoDecodeFailures == 2, "stalled frame 0 + blocked non-sync frame 1")
+            #expect(viewer.stats.videoResyncDrops == 1, "blocked non-sync frame 1 counted in videoResyncDrops")
             #expect(viewer.stats.videoFramesApplied == 1, "recovered on sync frame 2; late hung callback ignored")
         }
 

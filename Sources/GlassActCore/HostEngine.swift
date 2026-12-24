@@ -588,18 +588,22 @@ public final class HostEngine: @unchecked Sendable {
     /// Experiment (the bench's `--no-codec-upgrade`): false keeps a live region's codec until it
     /// dissolves, as before 26.11.3.
     public var upgradesLiveRegions = true
-    /// Minimum region pixel count (`16.0 MP`, above 5K `5120×2880`) at which a base `Apple7`
-    /// (`7/8`-core M1) Host routes video regions directly to the dedicated Apple Media Engine
-    /// (`VTHEVCRegionEncoder`); up through 5K (`GSCRegionEncoder.fitsWorkingSet`-guarded), base
-    /// `Apple7` runs `GSC4` Tier 2 with 2-slot GPU/rANS overlap and steps down to hardware `HEVC`
-    /// only if `GSCRegionEncoder.start` refuses the working set or `isComputeOverloaded` latches.
-    public static let baseApple7HEVCPreferredPixels = 16_000_000
+    /// Minimum region pixel count (`4.50 MP`, above 13" M1 Retina `2560×1600` `4.10 MP` and QHD
+    /// `2560×1440` `3.69 MP`) at which a base `Apple7` (`7/8`-core M1) Host routes video regions
+    /// directly to the dedicated Apple Media Engine (`VTHEVCRegionEncoder`) without prewarming or
+    /// allocating a `GSC4` DPB. Below `4.50 MP` (`1080p`, 24" iMac `2240×1260` `2.82 MP`, `2560×1440`
+    /// `3.69 MP`, `2560×1600` `4.10 MP`), base `Apple7` runs `GSC4` Tier 2 with 2-slot GPU/rANS
+    /// overlap (`48–51 fps` scroll, `< 8 %` `4:4:4` UI, persistent `q = 1` lossless settle) and
+    /// steps down to hardware `HEVC` (with `60 s` cooldown retry) only on sustained continuous
+    /// overload or `fitsWorkingSet` refusal; at `>= 4.50 MP` (`4K` `8.29 MP`, `3682×2380` `8.76 MP`,
+    /// `5K` `14.75 MP`), hardware `HEVC` sustains `55–57 fps` directly from frame 0.
+    public static let baseApple7HEVCPreferredPixels = 4_500_000
     /// True when this Host runs on a base `Apple7` GPU (`7/8`-core M1 with `<= 4` P-cores).
     public var hostIsBaseApple7GPU = false
 
     /// True when this session negotiated 8-bit `GSC4`, is not currently running an active `GSC4`
     /// stream, and is eligible to select `GSC4` at `(width, height)` (skipping default HEVC-only
-    /// Viewers, 10-bit/HDR sessions, and `>= 3.0 MP` base-`Apple7` hardware-`HEVC` sessions).
+    /// Viewers, 10-bit/HDR sessions, and `>= 4.50 MP` base-`Apple7` hardware-`HEVC` sessions).
     public func wantsGSC4Prewarm(width: Int, height: Int) -> Bool {
         guard !colorMode.is10Bit,
               !videoStalled,
@@ -1424,7 +1428,7 @@ public final class HostEngine: @unchecked Sendable {
         regionBandCounts = ContiguousArray(repeating: 0, count: grid.rows)
         encodeWorkers = (0..<max(2, min(12, ProcessInfo.processInfo.activeProcessorCount - 2))).map { _ in EncodeWorker() }
         #if os(macOS)
-        if grid.count >= Self.metalWebpMinTiles && Self.metalWebpEnabled {
+        if grid.count >= Self.baseApple7MetalWebpMinTiles && Self.metalWebpEnabled {
             metalVP8L = MetalVP8LTileEncoder(initialCapacity: 0)
             if metalVP8L != nil {
                 metalTileXY.reserveCapacity(grid.count)
@@ -3078,7 +3082,8 @@ public final class HostEngine: @unchecked Sendable {
         let settleDrain = !regionActive && tickSettleVolunteers > 0
         let metalActiveBurst: Bool
         #if os(macOS)
-        metalActiveBurst = metalVP8L != nil && vp8lEffort == nil
+        let minMetalTiles = effectiveMetalWebpMinTiles
+        metalActiveBurst = metalVP8L != nil && vp8lEffort == nil && grid.count >= minMetalTiles
         #else
         metalActiveBurst = false
         #endif
@@ -3127,7 +3132,7 @@ public final class HostEngine: @unchecked Sendable {
             // Partial edge tiles stay on CPU `RustWebPEncoder`.
             #if os(macOS)
             var metalPending: MetalVP8LTileEncoder.PendingBatch?
-            if let metal = metalVP8L, vp8lEffort == nil, webpCandidateCount >= Self.metalWebpMinTiles {
+            if let metal = metalVP8L, vp8lEffort == nil, webpCandidateCount >= minMetalTiles {
                 metalTileXY.removeAll(keepingCapacity: true)
                 metalTileSlots.removeAll(keepingCapacity: true)
                 for q in 0..<qualCount where webpTryFlags[q] == 1 {
@@ -3137,7 +3142,7 @@ public final class HostEngine: @unchecked Sendable {
                         metalTileSlots.append(Int32(q))
                     }
                 }
-                if metalTileXY.count >= Self.metalWebpMinTiles {
+                if metalTileXY.count >= minMetalTiles {
                     let pixelFmt: MetalVP8LTileEncoder.PixelInputFormat = colorMode.is10Bit ? .rgb10a2 : .bgra8
                     metalPending = metalTileXY.withUnsafeBufferPointer { xyBuf in
                         metal.beginBatchStrided(frame: frame, bytesPerRow: bytesPerRow,

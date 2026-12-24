@@ -11,7 +11,7 @@ import GlassActWire
 import IOSurface
 import Testing
 
-@Suite("HostShareServer")
+@Suite("HostShareServer", .serialized)
 struct HostShareServerTests {
     private final class Box<T>: @unchecked Sendable {
         private let lock = NSLock()
@@ -678,7 +678,7 @@ struct HostShareServerTests {
             capabilities: [],
             dataDirectory: dir,
             viewerLogsDirectory: dir.appendingPathComponent("logs"),
-            encoderIdleReleaseSeconds: 0.12,
+            encoderIdleReleaseSeconds: 0.60,
             startCaptureOnConnect: false,
             requireScreenRecordingPreflight: false,
             agentPolicyStore: InMemoryAgentPolicyStore()
@@ -694,7 +694,7 @@ struct HostShareServerTests {
         let retained = Self.makeBGRA(width: width, height: height, seed: 47)
         server.submitBGRAFrame(retained, bytesPerRow: width * 4, width: width, height: height)
 
-        func connectViewer(name: String) -> (link: InProcLink, viewer: ViewerEngine, queue: DispatchQueue) {
+        @Sendable func connectViewer(name: String) -> (link: InProcLink, viewer: ViewerEngine, queue: DispatchQueue) {
             let link = InProcLink()
             let q = DispatchQueue(label: "test.idle.\(name)")
             let viewer = ViewerEngine(transport: link.b, videoDecoders: nil, advertiseCursor: false, advertiseLossyTiles: false)
@@ -716,23 +716,27 @@ struct HostShareServerTests {
         #expect(v1GotRetained, "retained frame must drain immediately on HELLO_OK completion")
         #expect(releaseCount.value == 0)
 
-        // Disconnect Viewer #1 and reconnect Viewer #2 after 25 ms (< 120 ms idle delay):
-        // pending idle release must be cancelled and NOT fire at 160 ms!
+        // Disconnect Viewer #1 and reconnect Viewer #2 after 20 ms (< 600 ms idle delay) on the
+        // same serial `DispatchQueue.main` queue as `scheduleEncoderIdleRelease`: pending idle
+        // release must be cancelled and NOT fire past the 600 ms deadline!
         await MainActor.run { server.disconnectViewer(status: "transient drop") }
-        _ = await Self.waitUntil(2.0) { server.phase == .listening }
+        _ = await Self.waitUntilMain(2.0) { server.phase == .listening }
         #expect(releaseCount.value == 0, "disconnect must defer releaseIdleResources behind grace timer")
 
-        try? await Task.sleep(for: .milliseconds(25))
-        let v2 = connectViewer(name: "viewer-2")
-        let v2Connected = await Self.waitUntil(2.0) { server.phase == .viewerConnected }
+        let v2: (link: InProcLink, viewer: ViewerEngine, queue: DispatchQueue) = await withCheckedContinuation { cont in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+                cont.resume(returning: connectViewer(name: "viewer-2"))
+            }
+        }
+        let v2Connected = await Self.waitUntilMain(2.0) { server.phase == .viewerConnected }
         #expect(v2Connected)
-        try? await Task.sleep(for: .milliseconds(160))
+        try? await Task.sleep(for: .milliseconds(680))
         #expect(releaseCount.value == 0, "reconnecting within grace must cancel pending releaseIdleResources")
         _ = v2
 
-        // Now disconnect Viewer #2 and stay idle past the 120 ms grace -> `releaseIdleResources` fires once.
+        // Now disconnect Viewer #2 and stay idle past the 600 ms grace -> `releaseIdleResources` fires once.
         await MainActor.run { server.disconnectViewer(status: "idle disconnect") }
-        let releasedOnIdle = await Self.waitUntil(2.0) { releaseCount.value == 1 }
+        let releasedOnIdle = await Self.waitUntil(3.0) { releaseCount.value == 1 }
         #expect(releasedOnIdle)
 
         // Stopping the server releases idle encoder resources immediately as well.

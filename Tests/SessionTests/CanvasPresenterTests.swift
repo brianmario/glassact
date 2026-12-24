@@ -867,5 +867,73 @@ struct CanvasPresenterTests {
         #expect(controller.telemetryTimerForTesting == nil)
         _ = controller.session.waitUntilClosed(timeout: 2.0)
     }
+
+    @MainActor
+    @Test("MetalCanvasTarget uses 2-drawable swapchain and event-driven engine dirty wakeup presents without manual step()")
+    func metalTargetDoubleBuffersAndEventDrivenDirtyWakeupPresents() async throws {
+        if MTLCreateSystemDefaultDevice() != nil {
+            let parent = CALayer()
+            let target = try #require(MetalCanvasTarget(parent: parent))
+            #expect(target.layer.maximumDrawableCount == 2)
+        }
+
+        let (hostPipe, viewerPipe) = makePipePair()
+        let hostQueue = DispatchQueue(label: "test.wake.host")
+        let session = ViewerSession(
+            transport: viewerPipe,
+            deliversOnQueue: false,
+            target: "pipe-wake-test",
+            options: .init(cursorMetadata: true, video: false, deviceName: "WakeTest")
+        )
+        let host = HostEngine(width: 128, height: 64, transport: hostPipe)
+        hostPipe.onControl = { data in
+            hostQueue.async { host.handleControl(data, nowUS: MonotonicClock.nowUS) }
+        }
+        let presenter = CanvasPresenter(session: session)
+        var framesLanded = 0
+        presenter.onFrame = { (_: SurfacePresenter.Frame) in framesLanded += 1 }
+        presenter.setDisplayLinkActive(true)
+
+        session.start()
+        hostQueue.async { host.start(nowUS: MonotonicClock.nowUS) }
+        let running = await waitUntil(2.0) {
+            hostQueue.sync { host.state == .running }
+        }
+        #expect(running)
+
+        // Drive initial grid discovery + host frames WITHOUT calling `presenter.step()` manually:
+        // the edge-triggered `engine.onPresentNeeded` wakeup must adopt the grid and present.
+        let bgra = makeBGRA(width: 128, height: 64, seed: 42)
+        hostQueue.async {
+            bgra.withUnsafeBytes {
+                host.encodeTick(frame: $0, bytesPerRow: 128 * 4, dirtyRects: nil,
+                                captureTimestampUS: 10_000, nowUS: 10_000)
+            }
+        }
+        let wokeGrid = await waitUntilMain(2.0) {
+            framesLanded >= 1 || presenter.grid != nil
+        }
+        #expect(wokeGrid)
+        if framesLanded == 0 {
+            let bgra2 = makeBGRA(width: 128, height: 64, seed: 99)
+            hostQueue.async {
+                bgra2.withUnsafeBytes {
+                    host.encodeTick(frame: $0, bytesPerRow: 128 * 4, dirtyRects: nil,
+                                    captureTimestampUS: 26_667, nowUS: 26_667)
+                }
+            }
+            let secondLanded = await waitUntilMain(2.0) { framesLanded >= 1 }
+            #expect(secondLanded)
+        }
+
+        // Disabling the display link clears `engine.onPresentNeeded` (`0` idle wakeups, `INV-10`).
+        presenter.setDisplayLinkActive(false)
+        let hookCleared = await waitUntil(1.0) {
+            session.queue.sync { session.engine.onPresentNeeded == nil }
+        }
+        #expect(hookCleared)
+        session.stop()
+        _ = session.waitUntilClosed(timeout: 2.0)
+    }
     #endif
 }

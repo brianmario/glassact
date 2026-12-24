@@ -68,6 +68,9 @@ struct VideoRegionTable {
         /// The frame failed because the decoder hit a silent stall (timeout,
         /// dropped frame, or zero-delivery hang).
         var stalled = false
+        /// The frame was a non-sync frame skipped while the region or decoder
+        /// was awaiting a sync frame after a stream replacement or prior failure.
+        var blockedByResync = false
         /// The region has now been undecodable for longer than
         /// `undecodableLimitUS`: the engine fails the session.
         var undecodableTooLong = false
@@ -163,7 +166,8 @@ struct VideoRegionTable {
         // After a stream reset, an inter frame may predict from frames lost
         // with the old stream, and a decoder can't tell (AV1's reference
         // slots, HEVC's DPB): only a sync frame is decodable then.
-        let frameBlockedByResync = slot.awaitingSync && !sync
+        let frameBlockedByResync = !sync
+            && (slot.awaitingSync || (decoder as? any NativeVideoRegionDecoder)?.isAwaitingSync == true)
         let decoded = !frameBlockedByResync && decoder.decode(data, sync: sync) { pixels, rowBytes in
             guard rowBytes >= slot.w * 4, pixels.count >= (slot.h - 1) * rowBytes + slot.w * 4 else { return }
             Self.apply(region: region, slot: slot, stamp: stamp, claims: claims, grid: grid, tileSeq: tileSeq,
@@ -173,7 +177,14 @@ struct VideoRegionTable {
             blits += 1
         }
         return record(region: region, decoded: decoded, blits: blits, nowUS: nowUS,
-                      stalled: !frameBlockedByResync && decoder.lastDecodeStalled)
+                      stalled: !frameBlockedByResync && decoder.lastDecodeStalled,
+                      blockedByResync: frameBlockedByResync)
+    }
+
+    func isAwaitingSync(region: Int, generation: UInt32) -> Bool {
+        guard isCurrent(region: region, generation: generation) else { return false }
+        return slots[region].awaitingSync
+            || (slots[region].decoder as? any NativeVideoRegionDecoder)?.isAwaitingSync == true
     }
 
     func nativeDecoder(region: Int, generation: UInt32) -> (any NativeVideoRegionDecoder)? {
@@ -186,7 +197,8 @@ struct VideoRegionTable {
     /// Native completions use exactly the same claim cursor, LWW gate and
     /// recovery state as synchronous decoders. Only the pixel copy differs.
     mutating func finishNative(region: Int, generation: UInt32, stamp: UInt32, claims: VideoClaims,
-                               decoded: Bool, stalled: Bool, nowUS: UInt64, grid: TileGrid,
+                               decoded: Bool, stalled: Bool, blockedByResync: Bool = false,
+                               nowUS: UInt64, grid: TileGrid,
                                tileSeq: ContiguousArray<UInt32>, dirty: inout DirtyTiles,
                                overlaySeq: inout ContiguousArray<UInt32>,
                                overlayOn: inout ContiguousArray<Bool>,
@@ -198,7 +210,8 @@ struct VideoRegionTable {
                        overlayRegion: &overlayRegion,
                        pixels: nil, rowBytes: 0, overlay: nil)
         }
-        return record(region: region, decoded: decoded, blits: decoded ? 1 : 0, nowUS: nowUS, stalled: stalled)
+        return record(region: region, decoded: decoded, blits: decoded ? 1 : 0, nowUS: nowUS,
+                      stalled: stalled, blockedByResync: blockedByResync)
     }
 
     private static func apply(region: Int, slot: Slot, stamp: UInt32, claims: VideoClaims, grid: TileGrid,
@@ -268,8 +281,9 @@ struct VideoRegionTable {
         }
     }
 
-    private mutating func record(region: Int, decoded: Bool, blits: Int, nowUS: UInt64, stalled: Bool) -> FrameResult {
-        var result = FrameResult(blits: blits, decoded: decoded)
+    private mutating func record(region: Int, decoded: Bool, blits: Int, nowUS: UInt64,
+                                 stalled: Bool, blockedByResync: Bool = false) -> FrameResult {
+        var result = FrameResult(blits: blits, decoded: decoded, blockedByResync: !decoded && blockedByResync)
         if decoded {
             slots[region].awaitingSync = false
             slots[region].stalled = false

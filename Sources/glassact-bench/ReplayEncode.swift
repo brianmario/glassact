@@ -71,6 +71,7 @@ func cmdReplayEncode(_ reader: ScapReader, traceName: String, opts: Options) thr
     let colorMode = benchColorMode(opts.string("color"))
     let host = HostEngine(width: width, height: height, transport: transport,
                           colorMode: colorMode, encodeTimer: realTimer)
+    host.hostIsBaseApple7GPU = HostVideoEncoderSuite.detectBaseApple7GPU
     if opts.has("limit-mbit") { host.rateLimit = .megabits(opts.int("limit-mbit", 25)) }
     if opts.has("vp8l-effort") { host.vp8lEffort = Int32(opts.int("vp8l-effort", 4)) }
     if opts.has("keyframe-effort") { host.keyframeEffort = Int32(opts.int("keyframe-effort", 4)) }
@@ -165,7 +166,7 @@ func cmdReplayEncode(_ reader: ScapReader, traceName: String, opts: Options) thr
     batches: \(host.stats.batchesSent)   captures dropped: \(host.stats.batchesDropped)
       paths: scrolls \(host.stats.scrollsSent) (satisfied \(host.stats.scrollSatisfiedTiles) tiles) · deltas \(host.stats.deltasSent) · cache refs \(host.stats.cacheRefsSent) · lossy tiles \(host.stats.lossyTilesSent) · keyframes \(host.stats.keyframesSent) (\(formatBytes(host.stats.keyframeBytesSent)))
       vp8l routing: \(host.stats.webpProbes) probes, \(host.stats.webpProbesSkipped) skipped by positional memory \
-    (\(String(format: "%.0f", 100.0 * Double(host.stats.webpProbesSkipped) / Double(max(1, host.stats.webpProbes + host.stats.webpProbesSkipped))))% avoided)
+    (\(String(format: "%.0f", 100.0 * Double(host.stats.webpProbesSkipped) / Double(max(1, host.stats.webpProbes + host.stats.webpProbesSkipped))))% avoided) · metal vp8l: \(host.stats.metalWebpBatches) batches (\(host.stats.metalWebpTiles) tiles)
     """)
     // Tick-size decomposition: where do the steady-state bytes live?
     if !tickProfile.isEmpty {

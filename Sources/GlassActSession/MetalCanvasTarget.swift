@@ -22,6 +22,7 @@ final class MetalCanvasTarget: @unchecked Sendable {
         layer.device = device
         layer.isOpaque = true
         layer.framebufferOnly = true
+        layer.maximumDrawableCount = 2
         layer.contentsGravity = .resize
         layer.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull()]
         applyColorMode(colorMode)
@@ -97,7 +98,7 @@ final class MetalCanvasTarget: @unchecked Sendable {
     func draw(
         _ renderer: MetalCanvasRenderer,
         generation: Int,
-        onPresented: @escaping @Sendable (_ presentedUS: UInt64) -> Void,
+        onPresented: @escaping @Sendable (_ presentedUS: UInt64?) -> Void,
         completion: @escaping @Sendable (Result) -> Void
     ) {
         queue.async { [self] in
@@ -115,7 +116,10 @@ final class MetalCanvasTarget: @unchecked Sendable {
                 }
                 drawable.addPresentedHandler { presentedDrawable in
                     let pt = presentedDrawable.presentedTime
-                    guard pt > 0 else { return }
+                    guard pt > 0 else {
+                        onPresented(nil)
+                        return
+                    }
                     let callbackNowUS = MonotonicClock.nowUS
                     let callbackMedia = CACurrentMediaTime()
                     let presentedUS: UInt64

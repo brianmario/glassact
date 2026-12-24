@@ -586,6 +586,8 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
         originY = y
     }
 
+    package var isAwaitingSync: Bool { awaitingSync }
+
     private func clearPendingSubmission() {
         pendingDecode = false
         submitUS = 0

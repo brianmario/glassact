@@ -921,7 +921,10 @@ residuals into the fresh set (`worklistFresh`).
   - Effort is 4 on ticks of ≤ 32 tiles and 1 above that.
   - On Apple-silicon macOS Hosts (`#if os(macOS)`, disabled by
     `GLASSACT_NO_METAL_WEBP=1` or explicit `vp8lEffort`), ticks with ≥ 768 full
-    64×64 VP8L candidates offload full-tile VP8L asynchronously to
+    64×64 VP8L candidates (`≥ 192` on base `Apple7` `≤ 4` P-core Hosts,
+    `baseApple7MetalWebpMinTiles`, so `SendGovernor`-chunked `192–512`-tile
+    post-dissolve repaints offload to the M1 GPU without regressing cold-clock
+    GPU DVFS on `12+`-core Macs) offload full-tile VP8L asynchronously to
     `MetalVP8LTileEncoder` (3-pass MSL 3.1 compute pipeline, ≤ 4.6 KB
     threadgroup SRAM, 3-bucket worklist compaction, zero-copy `bytesNoCopy` on
     page-aligned capture buffers, grow-only GPU buffers per `INV-7`),
@@ -966,7 +969,7 @@ residuals into the fresh set (`worklistFresh`).
     VP8L size; `const` (`1` B) handles constant low bits, and
     `packed6{Raw,LZ4,LZBITMAP}` carries true 10-bit gradients losslessly;
   - on Apple-silicon macOS Hosts, large 10-bit ticks (`≥ 768` full 64×64
-    tiles, including post-dissolve settles) offload MSB8 VP8L to
+    tiles, or `≥ 192` on base `Apple7` Hosts, including post-dissolve settles) offload MSB8 VP8L to
     `MetalVP8LTileEncoder` (`pixelMode = 1` reading `'l10r'` words directly in
     `k_vp8l_transform`) overlapped with CPU `extractRGB10A2LSB6` + LZ4
     compression (`MetalLsbMeta`), assembling `0x0D` payloads in the merge pass
@@ -1142,13 +1145,16 @@ first negotiated codec whose encoder starts; START carries its id.
 - An Apple-silicon Host (`HostVideoEncoders`) prefers `[GSC4, AV1, HEVC]` in 8-bit
   SDR sessions (`[AV1, HEVC]` when `GLASSACT_NO_GSC4=1`, `[HEVC]` on Intel/VM Hosts;
   on base `Apple7` GPUs — `hostIsBaseApple7GPU`, `7/8`-core M1 with `≤ 4` P-cores —
-  regions `≥ 16.0 MP` (`baseApple7HEVCPreferredPixels = 16_000_000`, above 5K
-  `5120×2880`) on unmeasured or `≥ 1.5 Mbit/s` Rung-0 links route directly to
-  hardware `VTHEVCRegionEncoder` via `prefersHardwareHEVCForBaseApple7`, while
-  resolutions up through 5K that pass `GSCRegionEncoder.fitsWorkingSet` run `GSC4`
-  Tier 2 with 2-slot GPU/rANS overlap and step down hitlessly to hardware `HEVC`
-  only if `start` refuses the working set or the rolling 3-of-5 `≥ 45 ms` overload
-  latch fires, preserving `< 1.5 Mbit/s` `GSC4` / `AV1` thin-link compact recovery).
+  regions `≥ 4.50 MP` (`baseApple7HEVCPreferredPixels = 4_500_000`, e.g. `4K`
+  `3840×2160`, `3682×2380`, `5K` `5120×2880`) on unmeasured or `≥ 1.5 Mbit/s` Rung-0
+  links route directly to hardware `VTHEVCRegionEncoder` via
+  `prefersHardwareHEVCForBaseApple7` without prewarming or allocating a `GSC4` DPB,
+  while `< 4.50 MP` resolutions (`1080p`, 24" iMac `2240×1260`, `2560×1440` `3.69 MP`,
+  13" Retina `2560×1600` `4.10 MP`) that pass `GSCRegionEncoder.fitsWorkingSet` run
+  `GSC4` Tier 2 with 2-slot GPU/rANS overlap and step down hitlessly to hardware
+  `HEVC` only if `start` refuses the working set or the rolling 3-of-5 `≥ 65 ms`
+  continuous-motion overload latch fires, retrying `GSC4` on a new region after the
+  `60 s` cooldown and preserving `< 1.5 Mbit/s` `GSC4` / `AV1` thin-link compact recovery).
   A Viewer advertises `videoGSC4` and AV1 independently only when its user opts in
   (**Use GSC4 4:4:4 video** and **Use AV1 video**, both default off), so codec
   selection remains the Viewer's choice; every default session runs HEVC.
@@ -1247,10 +1253,12 @@ first negotiated codec whose encoder starts; START carries its id.
       `Apple8+` and M1 Pro/Max/Ultra start at `tier = 0` (`floorTier = 0`),
       bit-identical to unthrottled `GSC4`.
     - **Tier pruning, `< 8 %` `4:4:4` partial-UI preservation, & post-motion `4:4:4`
-      refine:** `maxPendingFrames` tightens `3 → 2 → 1` across Tiers `0 → 1 → 2` to
-      prevent multi-frame GPU queueing on slower GPUs, while `postMotionRefine`
-      remains enabled across all tiers (`0...2`) once motion pauses and
-      `framesPending == 0`.
+      refine:** `maxPendingFrames` tightens `3 → 2 → 2/1` across Tiers `0 → 1 → 2`
+      (holding `2` in Tier 2 while `interWorkMS < 85 ms`, `tier2SinglePendingFrameMS`,
+      so `50–80 ms` PIP video never serializes subsequent scrolling down to 1 slot, and
+      clamping to `1` at `≥ 85 ms` to prevent multi-frame GPU queueing), while
+      `postMotionRefine` remains enabled across all tiers (`0...2`) once motion pauses
+      and `framesPending == 0`.
       Tier 1 (`GGSC_RATE_FLAG_EFFORT_FAST`) and Tier 2 (`EFFORT_FAST | EFFORT_FASTEST`)
       skip key/inter Pin-Drop IBC (`28 MiB` hash-table sweeps) and prune
       `16×16 → 4×8×8` splits via the zero-barrier `tg_mb16_split8_ui_proxy_32`
@@ -1302,18 +1310,23 @@ first negotiated codec whose encoder starts; START carries its id.
       `releaseCachedResources()` and 60 s idle eviction; `AdaptiveEffortPolicy`
       for Hybrid AV1 mirrors the same `max(0.50, codedShare)` projection, `≥ 20 %`-filtered
       `lastObservedTime`, and 1-tier `15 s / 60 s` cross-dissolve decay rules). If 4 consecutive `≥ 20 %` Tier-2 frames still take `≥ 85 ms`
-      with EWMA `≥ 85 ms` (or, on `< 16.0 MP` base `Apple7` `floorTier ≥ 2` regions,
-      a rolling 3-of-5 window of `≥ 8 %`-changed Tier-2 frames takes `≥ 45 ms` with
-      EWMA `≥ 45 ms`), `isComputeOverloaded` latches (`VideoRegionEncoder.isComputeOverloaded`),
+      with EWMA `≥ 85 ms` (or, on `< 4.50 MP` base `Apple7` `floorTier ≥ 2` regions,
+      a rolling 3-of-5 continuous-motion window of `≥ 8 %`-changed Tier-2 frames
+      without `> 400 ms` true idle pauses — `(now - prevObservedTime) - workSeconds ≤
+      baseApple7OverloadMaxIdleGapSeconds`, so `1 Hz` discrete page/tab switches never
+      accumulate an overload streak while back-to-back slow encodes of any duration
+      still latch — takes `≥ 65 ms` with EWMA `≥ 65 ms`), `isComputeOverloaded`
+      latches (`VideoRegionEncoder.isComputeOverloaded`),
       `GSCRegionEncoder.stop()` tears down the session immediately instead of
       pooling its `28+ MB` DPB, and — whenever `AV1` or `HEVC` is also negotiated —
       `HostEngine.stepDownOverloadedGSC4` (`HostStats.videoCodecStepDowns`) sets
       `gsc4UnavailableForCurrentGrid = true` with `gsc4StepDownAtUS = nowUS`
-      (reset on `resize`, or retried on non-base-`Apple7` GPUs on a newly formed
-      region once the `60 s`
-      `gsc4StepDownCooldownUS` expires so transient GPU contention does not
-      permanently disable `GSC4`, while permanent `start` refusals and base `Apple7`
-      GPUs keep `gsc4UnavailableForCurrentGrid` latched) and swaps
+      (reset on `resize`, or retried on non-base-`Apple7` GPUs and `< 4.50 MP` base
+      `Apple7` GPUs on a newly formed region once the `60 s`
+      `gsc4StepDownCooldownUS` expires — clearing stale `interWorkMS` on `seed()` — so
+      transient GPU contention or temporary full-screen video does not permanently
+      disable `GSC4`, while permanent `start` refusals and `≥ 4.50 MP` base `Apple7`
+      grids keep `gsc4UnavailableForCurrentGrid` latched) and swaps
       `regionSlots[0]` hitlessly in place via a new `VIDEO_START` generation to
       2-region spatial tandem (when `canFormTandem`) or hardware `HEVC` (preferred
       on base `Apple7`) / `AV1` without `VIDEO_STOP`, overlay dissolve, or tile repaint.
@@ -2579,8 +2592,11 @@ the bitmap ACK. That covers records that were:
   frame: frames the Host sent before it heard of the loss go out on the new
   stream under the same generation, after the ones lost with the old stream,
   and may predict from them (HEVC's DPB, AV1's reference slots), which no
-  decoder can tell. The rest are undecodable, which asks for a sync frame; a
-  Host that saw the loss dissolves the region anyway.
+  decoder can tell. The rest are undecodable, which asks for a sync frame
+  (counted additively in `ViewerStats.videoResyncDrops` / `video_resync_drops`
+  alongside `videoDecodeFailures` so normal post-reset / post-stall resync
+  skips remain distinguishable from genuine codec errors); a Host that saw the
+  loss dissolves the region anyway.
 - **Last resort:** a region still undecodable 2 s after its first failed
   frame fails the session, and the app reconnects. That leaves room for the
   first answer (a round trip plus a sync frame, which on a thin link can
@@ -2693,8 +2709,9 @@ teardown stops output immediately.
   ST 2084 PQ into display-referred linear EDR (`1.0` = 203-nit canonical SDR
   white, `10000 / 203` scale) before any 4-tap downscale average, preserving
   highlights above `1.0` unclamped.
-- A dedicated queue acquires the `CAMetalLayer` drawable and encodes a
-  full-screen triangle using a pipeline state cached per drawable pixel format:
+- A dedicated queue acquires the double-buffered (`maximumDrawableCount = 2`,
+  preventing 2-VSync triple-buffer swapchain queueing) `CAMetalLayer` drawable and
+  encodes a full-screen triangle using a pipeline state cached per drawable pixel format:
   - `sRGB8`: `.bgra8Unorm`, `CGColorSpace.sRGB`;
   - `p3_8`: `.bgra8Unorm`, `CGColorSpace.displayP3`;
   - `p3_10`: `.bgr10a2Unorm` on macOS (`.rgba16Float` on iPadOS, where
@@ -2703,18 +2720,23 @@ teardown stops output immediately.
     `wantsExtendedDynamicRangeContent = true`, and
     `CAEDRMetadata.hdr10(displayInfo: nil, contentInfo: nil, opticalOutputScale: 203)`.
   The draw queue verifies the current grid generation, registers
-  `drawable.addPresentedHandler` to record actual vsync presentation timestamps
+  `drawable.addPresentedHandler` to retire in-flight present slots (even when
+  `presentedTime == 0`) and record actual vsync presentation timestamps
   for non-dropped drawables (`presentedTime > 0`, using a preallocated 8-slot
   `PresentTimestampRing` so overlapping presentations never copy-on-write
-  renderer timestamp buffers, and with `ViewerController.onConfigured` and
-  `ViewerEngine.onFirstPictureAvailable` driving immediate event-driven
-  first-picture transitions alongside safety fallback timers), and schedules
+  renderer timestamp buffers, and with `ViewerController.onConfigured`,
+  `ViewerEngine.onFirstPictureAvailable`, and an edge-triggered
+  `ViewerEngine.onPresentNeeded` dirty wakeup — armed only while a display link is
+  active and `!blitInFlight && drawablesPendingPresent == 0`, with `0` idle timers
+  or allocations per `INV-7`/`INV-10` — committing mid-VSync frames ahead of the next
+  display refresh without waiting for the next `CADisplayLink` tick), and schedules
   `command.present(drawable)` before `command.commit()` so Core Animation presents
   on the first eligible display refresh upon GPU completion. The single-flight gate prevents
   writes to the texture or mask while the GPU reads them, while
-  `CanvasPresenter.pendingStepAfterBlit` coalesces frames arriving during an
-  in-flight blit and drains the latest picture immediately on completion. Neither main
-  nor the engine waits for a drawable or GPU completion.
+  `CanvasPresenter.pendingStepAfterBlit` (and immediate post-`reconfigure` drain on
+  grid/color adoption) coalesces frames arriving during an in-flight blit and drains
+  the latest picture immediately on completion. Neither main nor the engine waits for
+  a drawable or GPU completion.
 - The drawable matches the displayed pixel size up to 1:1. Downscaling
   averages four bilinear taps offset by ±¼ of the source footprint along
   each axis (`dfdx` and `dfdy`). Above 1:1 Core Animation magnifies the

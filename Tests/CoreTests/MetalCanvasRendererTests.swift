@@ -252,6 +252,8 @@ import VideoToolbox
             #expect(s.viewer.stats.videoDecoderStalls == 1)
             #expect(s.viewer.stats.videoSyncRequests == 1)
             #expect(s.viewer.stats.videoDecodeFailures == 2)
+            #expect(s.viewer.stats.videoResyncDrops == 1)
+            #expect(s.viewer.diagnosticsSnapshot().videoResyncDrops == 1)
             #expect(s.viewer.withPresentSources { _, overlay, _ in (73...76).contains(overlay?[0] ?? 0) } == true)
         }
     }
@@ -282,6 +284,7 @@ import VideoToolbox
         s.queue.sync {
             #expect(s.viewer.stats.videoSyncRequests == 1)
             #expect(s.viewer.stats.videoDecodeFailures == 2)
+            #expect(s.viewer.stats.videoResyncDrops == 1)
             #expect(s.decoder.stats.submitted == 2)
             #expect(s.decoder.nativeOutput)
         }

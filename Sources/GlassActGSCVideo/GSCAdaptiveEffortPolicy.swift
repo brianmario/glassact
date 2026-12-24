@@ -20,12 +20,13 @@ import GlassActGSCC
 ///   post-motion settle refine remains enabled (running in `4:4:4` once motion pauses).
 /// - **Tier 2 (`fastest`):** preserves `< 8 %` partial UI in full `4:4:4` and adds
 ///   `GGSC_RATE_FLAG_EFFORT_FASTEST` on larger updates/keyframes (integer MV, fast 1-candidate
-///   quantization, postfilter dering skip); `maxPendingFrames = 2` while `interWorkMS < 45 ms` so
-///   GPU+tokenization overlaps CPU rANS for 60 fps pacing, stepping down to `1` if `interWorkMS >= 45 ms`;
-///   keeps one-shot `180 ms` post-motion settle refine enabled (running in full `4:4:4` once motion
-///   pauses and `framesPending == 0`); latches `isComputeOverloaded` after 4 consecutive substantial
-///   Tier-2 frames `>= 85 ms` with EWMA `>= 85 ms` so `HostEngine` can hitlessly step the live
-///   region down to `AV1` or hardware `HEVC`.
+///   quantization, postfilter dering skip); `maxPendingFrames = 2` while `interWorkMS < 85 ms` so
+///   GPU+tokenization overlaps CPU rANS across desktop + PIP motion (`48–51 fps` scroll on
+///   `2560×1440` M1), stepping down to `1` only when `interWorkMS >= 85 ms`; keeps one-shot
+///   `180 ms` post-motion settle refine enabled (running in full `4:4:4` once motion pauses and
+///   `framesPending == 0`); latches `isComputeOverloaded` after 4 consecutive substantial Tier-2
+///   frames `>= 85 ms` (or 3-of-5 continuous `>= 65 ms` frames without `> 400 ms` idle pauses on
+///   base `Apple7`) so `HostEngine` can hitlessly step the live region down to `AV1` or hardware `HEVC`.
 ///
 /// Pure value type; `GSCRegionEncoder` owns it under `rateLock` and persists full-region snapshots
 /// across region dissolves in `SharedSessionPool` (cleared by `releaseCachedResources()`).
@@ -38,12 +39,16 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     /// Minimum changed share (`20 %`) for an inter frame to update `interWorkMS` or tier transitions
     /// on `floorTier < 2` GPUs (keeping blinking carets and `< 8 %` `4:4:4` UI ticks neutral).
     public static let substantialMinShare = 0.20
-    /// Minimum changed share (`8 %`, matching where Tier 2 engages) and rolling 3-of-5 frame
-    /// overload threshold (`45 ms`) on base `Apple7` (`floorTier >= 2`) so 10–25 fps `Sub420` `GSC4`
-    /// steps down promptly to 60 fps hardware `HEVC`.
+    /// Minimum changed share (`8 %`, matching where Tier 2 engages), rolling 3-of-5 continuous-frame
+    /// overload threshold (`65 ms`), and maximum true idle gap (`400 ms`, so `1 Hz` discrete page/tab
+    /// flips do not accumulate a continuous-motion streak) on base `Apple7` (`floorTier >= 2`).
     public static let baseApple7SubstantialMinShare = 0.08
-    public static let baseApple7OverloadFrameMS = 45.0
+    public static let baseApple7OverloadFrameMS = 65.0
     public static let baseApple7OverloadWindowToLatch = 3
+    public static let baseApple7OverloadMaxIdleGapSeconds = 0.40
+    /// Tier-2 `maxPendingFrames` `2 -> 1` drop threshold (`85 ms`, matching `overloadFrameMS`) so
+    /// `50–80 ms` PIP video frames do not serialize subsequent `24 ms` scrolling down to 1 slot.
+    public static let tier2SinglePendingFrameMS = 85.0
 
     /// Inter-frame encode EWMA / immediate thresholds (milliseconds) for stepping up and recovering.
     /// Calibrated above M4 Pro 5K Tier-0 costs (`photos` 12.8 ms avg with single 55–68 ms discrete
@@ -121,7 +126,7 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         switch tier {
         case ..<1: 3
         case 1: 2
-        default: interWorkMS < baseApple7OverloadFrameMS ? 2 : 1
+        default: interWorkMS < tier2SinglePendingFrameMS ? 2 : 1
         }
     }
 
@@ -161,7 +166,7 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     }
 
     /// Pipeline depth (`3 → 2 → 2/1` across Tiers `0 → 1 → 2`, holding `2` in Tier 2 while
-    /// `interWorkMS < 45 ms` so GPU+tokenize overlaps serial CPU rANS without 30 fps frame-skipping).
+    /// `interWorkMS < 85 ms` so GPU+tokenize overlaps serial CPU rANS without 1-slot serialization).
     public var maxPendingFrames: Int {
         Self.maxPendingFrames(forTier: tier, interWorkMS: interWorkMS)
     }
@@ -240,7 +245,10 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         if seededTier > floorTier {
             lastStepUpTime = previous.lastStepUpTime
         }
-        if carryMetrics && seededTier == previous.tier {
+        let staleMetrics = previous.isComputeOverloaded
+            || (now.isFinite && previous.lastObservedTime.isFinite
+                && now - previous.lastObservedTime >= Self.idleDecaySeconds)
+        if carryMetrics && !staleMetrics && seededTier == previous.tier {
             interWorkMS = previous.interWorkMS
             fastStreak = previous.fastStreak
         } else {
@@ -279,8 +287,23 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
     ) {
         let minShare = floorTier >= 2 ? Self.baseApple7SubstantialMinShare : Self.substantialMinShare
         guard workMS > 0, codedShare >= minShare else { return }
+        let prevObservedTime = lastObservedTime
         if now.isFinite {
             lastObservedTime = max(lastObservedTime, now)
+        }
+        // True idle stillness before this frame started encoding (`elapsed - workSeconds`):
+        // discrete 1 Hz page/tab flips (`~75 ms` spaced `1.0 s` apart -> `~0.92 s > 0.40 s` idle)
+        // clear the continuous-motion overload window, whereas back-to-back overloaded frames of
+        // any duration (even `750 ms` back-to-back -> `0.0 s <= 0.40 s` idle) stay continuous.
+        if now.isFinite, prevObservedTime.isFinite {
+            let idleBeforeFrame = (now - prevObservedTime) - (workMS / 1000.0)
+            if idleBeforeFrame > Self.baseApple7OverloadMaxIdleGapSeconds {
+                baseApple7OverloadMask = 0
+                overloadStreak = 0
+                if floorTier >= 2 {
+                    interWorkMS = 0
+                }
+            }
         }
         let clampedShare = min(1.0, codedShare)
         let activeEncodedTier = encodedAtTier ?? tier

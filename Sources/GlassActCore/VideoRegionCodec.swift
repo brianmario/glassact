@@ -203,6 +203,8 @@ package protocol NativeVideoRegionDecoder: VideoRegionDecoder, Sendable {
     /// (true for 4:2:0 NV12/P010 VideoToolbox; false for 4:4:4 BGRA8 `GSC4`).
     var nativeRequiresEvenDimensions: Bool { get }
     var hasPendingDecode: Bool { get }
+    /// True while the decoder is dropping non-sync frames until the next sync frame.
+    var isAwaitingSync: Bool { get }
     func setRegionOrigin(x: Int, y: Int)
     func setNativeOutput(_ enabled: Bool)
     func resetForStreamReplacement()
@@ -212,6 +214,7 @@ package protocol NativeVideoRegionDecoder: VideoRegionDecoder, Sendable {
 
 package extension NativeVideoRegionDecoder {
     var nativeRequiresEvenDimensions: Bool { true }
+    var isAwaitingSync: Bool { false }
     func resetForStreamReplacement() { resetAfterStall() }
 }
 

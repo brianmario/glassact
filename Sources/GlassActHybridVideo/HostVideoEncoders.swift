@@ -224,7 +224,8 @@ public extension HostVideoEncoderSuite {
             glassActAvailable: glassActAvailable,
             gsc4Available: resolvedGSC4Avail
         )
-        let baseApple7 = (resolvedGSC4 == .glassAct && GSCRegionEncoder.isBaseApple7GPU)
+        let baseApple7 = Self.detectBaseApple7GPU
+            || (resolvedGSC4 == .glassAct && GSCRegionEncoder.isBaseApple7GPU)
             || (resolvedAV1 == .glassAct && HybridRegionEncoder.isAvailable && GSCRegionEncoder.isBaseApple7GPU)
         return HostVideoEncoderSuite(
             preference: proto.preference,
