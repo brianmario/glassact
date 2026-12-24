@@ -136,7 +136,7 @@ struct NetworkEndpointsTests {
             .init(
                 name: "en0",
                 index: 18,
-                ipv4Addresses: [(NetworkEndpoints.parseIPv4HostOrder("192.168.3.195")!, 0xFFFF_FC00, "192.168.3.195")],
+                ipv4Addresses: [(NetworkEndpoints.parseIPv4HostOrder("192.168.4.20")!, 0xFFFF_FC00, "192.168.4.20")],
                 hasIPv6: true
             ),
             .init(
@@ -151,7 +151,7 @@ struct NetworkEndpointsTests {
 
         // 1. Regression for multi-NIC `.local` failure: pre-DNS picked en0 (18), mDNS resolved
         //    `fe80::...%en1` (scope = 15). Must clamp to 15 (en1), never leave at 18 (EHOSTUNREACH)!
-        let fe80 = NetworkEndpoints.parseIPv6Bytes("fe80::1891:5385:2a75:f9d1")
+        let fe80 = NetworkEndpoints.parseIPv6Bytes("fe80::1111:2222:3333:4444")
         #expect(NetworkEndpoints.reconcileBoundInterfaceIndex(
             family: AF_INET6, ipv4HostOrder: nil, ipv6Bytes: fe80, ipv6ScopeID: 15,
             requested: 18, allowUnboundFallback: false,
@@ -228,7 +228,7 @@ struct NetworkEndpointsTests {
             .init(
                 name: "en0",
                 index: 18,
-                ipv4Addresses: [(NetworkEndpoints.parseIPv4HostOrder("192.168.3.195")!, 0xFFFF_FC00, "192.168.3.195")],
+                ipv4Addresses: [(NetworkEndpoints.parseIPv4HostOrder("192.168.4.20")!, 0xFFFF_FC00, "192.168.4.20")],
                 hasIPv6: true
             ),
             .init(
@@ -239,9 +239,9 @@ struct NetworkEndpointsTests {
             ),
         ]
 
-        let wifiScoped = makeScopedV6("fe80::1891:5385:2a75:f9d1", scope: 15)
-        let ethernetScoped = makeScopedV6("fe80::1891:5385:2a75:f9d1", scope: 18)
-        let tunnelScoped = makeScopedV6("fe80::d211:e5ff:fe18:2dc8", scope: 28)
+        let wifiScoped = makeScopedV6("fe80::1111:2222:3333:4444", scope: 15)
+        let ethernetScoped = makeScopedV6("fe80::1111:2222:3333:4444", scope: 18)
+        let tunnelScoped = makeScopedV6("fe80::aaaa:bbbb:cccc:dddd", scope: 28)
         let lanV4OnEn1 = UDPAddress.parseLiteral(host: "10.10.50.99", port: 4433)!
 
         // When mDNS lists Wi-Fi (15) ahead of Gigabit Ethernet (18), requesting en0 (18) selects scope 18.

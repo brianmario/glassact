@@ -2714,7 +2714,7 @@ Measured the flat C `libxpc` boundary (`XPCHostListener` + `HostNetworkService`,
 
 ### AV1 post-skip rate cap, adaptive effort timing, and compute-triggered reduced frames (2026-12-07)
 
-Diagnosed from the remaining video-path stalls in the live `26.12.5` base M1 iMac capture (`Nicoles-iMac-3.local`, `2900×1578` and `3682×2380`):
+Diagnosed from the remaining video-path stalls in the live `26.12.5` Apple M1 iMac (8-core M1, 8-core Apple7 GPU, 16 GB) capture (`2900×1578` and `3682×2380`):
 1. **Post-skip super-frame oscillation (`2–3 fps` on `2900×1578`, `vlink 12.53 Mbps`, `vcap 10.65 Mbps`, `netq 1 ms`):** `HybridRateController` folded raw inter-frame gaps (`dtUS` up to 1 s) into `intervalUS` and `correction` without capping single inter frames against `vcap`, so a send-gate skip stretch handed the next full-screen inter frame a 350+ ms budget (`qindex 40`, ~125–150 KB) — immediately exceeding `VideoRateController.queueLimitBytes` (94 KB) and re-triggering `.backlog`/`.pacing` skips (`vskips 26–27`, `vpace 7–15`). Independently, `VideoRateController.queueLimitBytes` stayed fixed at `initialQueueBytes` (64 KB) while `rate == 0` even after the clean `startupCap` ramp proved 10–20 Mbps headroom.
 2. **Adaptive effort mistiming on base M1:** `AdaptiveEffortPolicy` allowed partial-window inter frames (25 % coded taking 15 ms = 60 ms full-screen projected) to count toward Tier 2 → Tier 1 recovery, ignored balanced GPU+CPU serial latency (~38 ms GPU + 38 ms CPU = 76 ms `venc` stuck in Tier 1), and held `keyTier2MS` at 260 ms (just above M1's ~245 ms internal `3682×2380` key frame).
 3. **Sustained Tier-2 compute overload at Retina/4K/5K:** Even in Tier 2, full-screen `3682×2380` motion on a base M1 ran `66–94 ms/frame` (`11–15 fps`), while `ReducedFramesPolicy` only downscaled soft upscaled video (`marginDB >= 5 dB`).
@@ -2742,7 +2742,7 @@ Tier 0 `av1seq` 5K `video` (`--skip 220 --frames 30 --q 36 --tiles 3x0 --inter -
 
 ### Bounded owed-tile draining, fresh-only scroll gating, and empty-rect static drain (2026-12-07)
 
-Diagnosed from a live `26.12.5` (and `26.12.4`) capture on a base M1 iMac (`Nicoles-iMac-3.local`, `3682×2380`, 2,204 tiles): after a video dissolve + brief Wi-Fi jitter dropped `SendGovernor.autoRate` to `0.0–0.2 MB/s`, the Host stayed deadlocked at `rate 0.0–0.1 MB/s` (`gov-deferred 60k–83k`) and `encode 50–61 %` for ~2 minutes **even on a completely static screen (`changes: no frames`, 10–27 tiles / 2 s)** — spiking to `encode 103–143 %` under activity and poisoning `LinkEstimate` to `cap 0.68 Mbps` (dragging AV1 `vcap` down to `0.77 Mbps`).
+Diagnosed from a live `26.12.5` (and `26.12.4`) capture on an Apple M1 iMac (8-core M1, 8-core Apple7 GPU, 16 GB; `3682×2380`, 2,204 tiles): after a video dissolve + brief Wi-Fi jitter dropped `SendGovernor.autoRate` to `0.0–0.2 MB/s`, the Host stayed deadlocked at `rate 0.0–0.1 MB/s` (`gov-deferred 60k–83k`) and `encode 50–61 %` for ~2 minutes **even on a completely static screen (`changes: no frames`, 10–27 tiles / 2 s)** — spiking to `encode 103–143 %` under activity and poisoning `LinkEstimate` to `cap 0.68 Mbps` (dragging AV1 `vcap` down to `0.77 Mbps`).
 
 Three compounding causes held `encodeDuty ≥ 50 %` (`SendGovernor.dutyGrowthCeiling`), blocking `autoRate` recovery:
 1. **`HostController.drainPendingWhileStatic` passed `dirtyRects: nil`** at 30 Hz against the unchanged `lastFrame`, forcing a full 2,204-tile hash (35 MB) plus a 35 MB `extractRegion` + `diffRegionTiles` copy/diff whenever a video region was active.
@@ -2774,7 +2774,7 @@ Standard faulted goldens (`--mode loop --drop 5 --dup 1 --reorder 10 --latency 2
 
 ### Adaptive AV1 effort tiers, Rust P-core QoS/sizing, dynamic pending frames, and parallel kernel prep (2026-12-06)
 
-Diagnosed from a live Host + Viewer capture on a base M1 iMac (`Nicoles-iMac-3.local`, `26.12.4`, 7–8 Apple7 GPU cores, 4P+4E CPU cores):
+Diagnosed from a live Host + Viewer capture on an Apple M1 iMac (8-core M1, 8-core Apple7 GPU, 16 GB; `26.12.4`, 4P+4E CPU cores):
 - **Compute-bound AV1 on slower Apple-silicon GPUs:** `5080×2502` keyframe 533 ms and inter `venc 775.1 ms` (1 fps, `vfull 10`); `3682×2380` (2,204 SBs, just below `NewPictureEffort.standard.minSuperblocks = 2400`) keyframe 394–413 ms and inter `venc 105–481 ms` (1–14 fps, `vfull 12–45`), with a sub-50 % active window (`2304×1536`, 39 % < 50 %) still hitting `venc 202.4 ms` (3 fps); `1840×1190` (551 SBs, below both `2400` and `learnedPruneMinSuperblocks = 900`) keyframe 145–156 ms (0.28 ms/SB, +56 % slower per SB than `3682×2380`) and inter `venc 80–95 ms` (5–12 fps, `vfull 12–19`).
 - **101 s cold Metal kernel compile on M1:** `HybridRegionEncoder.prepare()` ran on E-core-only `.utility` QoS and compiled 96 Metal pipelines serially, including 25 unused `fixed: false` general analysis kernels and the unused GPU closed-loop `k_recon` kernel.
 
