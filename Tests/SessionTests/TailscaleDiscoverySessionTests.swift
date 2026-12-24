@@ -33,7 +33,7 @@ private final class ManualClock: @unchecked Sendable {
         let end = lock.withLock { nowMS + ms }
         while let work = nextDue(by: end) { work.perform() }
         lock.withLock { nowMS = end }
-        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        await drainMainQueue()
     }
 
     private func nextDue(by end: Int) -> DispatchWorkItem? {
@@ -44,6 +44,14 @@ private final class ManualClock: @unchecked Sendable {
             nowMS = pending[i].dueMS
             return pending.remove(at: i).work
         }
+    }
+}
+
+/// Lets the main queue run what is already on it, and what that queues in turn: each probe result
+/// takes one turn, and a failed one starts the next probe.
+@MainActor private func drainMainQueue(turns: Int = 10) async {
+    for _ in 0..<turns {
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
     }
 }
 
@@ -184,7 +192,7 @@ struct TailscaleDiscoverySessionTests {
             nearby: [NearbyHost(name: "Desk Mac", host: "desk.local", port: 4433, isLaptop: false)],
             knownHosts: knownHosts
         )
-        try? await Task.sleep(for: .milliseconds(40))
+        await drainMainQueue()
 
         // Nearby host must NOT be probed over Tailscale; off-LAN Studio must be marked reachable.
         let probedHosts = recorder.lock.withLock { recorder.probed.map(\.host) }
@@ -238,6 +246,7 @@ struct TailscaleDiscoverySessionTests {
 
         // Case 1: Foreign coffee-shop Wi-Fi where 192.168.1.9 belongs to a DIFFERENT Mac (cert mismatch!),
         // while Tailscale 100.88.1.9 answers with the pinned Studio key -> Tailscale wins without false mismatch error!
+        let clock1 = ManualClock()
         var outcome1: HostDialPlan.SelectOutcome?
         HostDialPlan.selectBestCandidate(
             candidates: cands,
@@ -264,11 +273,11 @@ struct TailscaleDiscoverySessionTests {
                     ))
                 }
             },
+            schedule: clock1.timer,
             completion: { outcome1 = $0 }
         )
-        for _ in 0..<40 where outcome1 == nil {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        // Every probe answers at once, so no timer may be needed.
+        await clock1.advance(ms: 0)
         #expect(outcome1 == .selected(HostDialPlan.Candidate(
             endpoint: HostEndpoint(host: "100.88.1.9", port: 4433),
             boundInterfaceIndex: 0,
@@ -277,6 +286,7 @@ struct TailscaleDiscoverySessionTests {
 
         // Case 2: Older pre-26.12.7 Host without `glassact-signin` (all probes return nil, no mismatch)
         // -> falls back cleanly to attempt-rotated candidate (`attempt 2` -> second candidate).
+        let clock2 = ManualClock()
         var outcome2: HostDialPlan.SelectOutcome?
         HostDialPlan.selectBestCandidate(
             candidates: cands,
@@ -287,11 +297,11 @@ struct TailscaleDiscoverySessionTests {
             probe: { _, _, _, _, done in
                 done(.init(response: nil, hostFingerprint: nil, hostKeyMismatch: false, error: "no alpn"))
             },
+            schedule: clock2.timer,
             completion: { outcome2 = $0 }
         )
-        for _ in 0..<30 where outcome2 == nil {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        // Every probe answers at once, so no timer may be needed.
+        await clock2.advance(ms: 0)
         #expect(outcome2 == .selected(cands[1]))
     }
 
@@ -375,13 +385,13 @@ struct TailscaleDiscoverySessionTests {
             WireHostEndpoint(kind: HostEndpointKind.tailscale, port: 4433, host: "100.88.1.9"),
             WireHostEndpoint(kind: HostEndpointKind.lan, port: 4433, host: "192.168.1.9"),
         ])
-        try? await Task.sleep(for: .milliseconds(40))
+        await drainMainQueue()
         #expect(env.lock.withLock { env.probeCalls.count } == 1)
         #expect(cutoverResult == nil)
 
         // Re-evaluating on the SAME coffee-shop Wi-Fi does ZERO repeat probes (INV-10).
         mon.evaluateNow()
-        try? await Task.sleep(for: .milliseconds(30))
+        await drainMainQueue()
         #expect(env.lock.withLock { env.probeCalls.count } == 1)
 
         // Laptop joins home Wi-Fi (new physical subnet signature) -> probes with IP_BOUND_IF (6) and cuts over!
@@ -398,9 +408,7 @@ struct TailscaleDiscoverySessionTests {
             )
         }
         mon.evaluateNow()
-        for _ in 0..<30 where cutoverResult == nil {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await drainMainQueue()
 
         #expect(cutoverResult?.0 == HostEndpoint(host: "192.168.1.9", port: 4433))
         #expect(cutoverResult?.1 == 1_400)
@@ -701,9 +709,7 @@ struct TailscaleDiscoverySessionTests {
             refreshInterval: 0
         )
         monitor.refreshNow(savedHosts: [latchedSaved], nearby: [], knownHosts: knownHosts)
-        for _ in 0..<30 where monitor.reachableEndpoints[latchedSaved.id] == nil {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        await drainMainQueue()
         let monitorProbed = recorder.lock.withLock { recorder.probed }
         #expect(monitorProbed == [tsV4],
                 "TailnetPresenceMonitor must probe Tailscale IPv4 before latched IPv6 (probed \(monitorProbed))")
@@ -728,6 +734,7 @@ struct TailscaleDiscoverySessionTests {
             var launched: [HostEndpoint] = []
         }
         let logWinV4 = ProbeLog()
+        let clockV4 = ManualClock()
         var outcomeV4: HostDialPlan.SelectOutcome?
         HostDialPlan.selectBestCandidate(
             candidates: cands,
@@ -737,7 +744,7 @@ struct TailscaleDiscoverySessionTests {
             probeTimeoutSeconds: 1.0,
             cancellableProbe: { ep, pin, _, _, done in
                 logWinV4.lock.withLock { logWinV4.launched.append(ep) }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 0.004) {
+                clockV4.after(ms: 4) {
                     done(.init(
                         response: SignInResponse(.approved),
                         hostFingerprint: pin,
@@ -748,19 +755,19 @@ struct TailscaleDiscoverySessionTests {
                 }
                 return {}
             },
+            schedule: clockV4.timer,
             completion: { outcomeV4 = $0 }
         )
-        for _ in 0..<50 where outcomeV4 == nil {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        try? await Task.sleep(for: .milliseconds(150))
+        // Past the reply, then well past the IPv6 delay.
+        await clockV4.advance(ms: 4)
+        await clockV4.advance(ms: 1_000)
         #expect(outcomeV4 == .selected(HostDialPlan.Candidate(endpoint: tsV4, boundInterfaceIndex: 0, isTailscale: true)))
         #expect(logWinV4.lock.withLock { logWinV4.launched } == [tsV4],
                 "Tailscale IPv6 timer must be cancelled once Tailscale IPv4 wins")
 
         // 5. If Tailscale IPv4 fails early (e.g. IPv6-only cellular/NAT64), Tailscale IPv6 advances
         //    immediately without waiting out `tailscaleIPv6DelaySeconds`.
-        let startedFallback = ContinuousClock.now
+        let clockV6 = ManualClock()
         var outcomeV6: HostDialPlan.SelectOutcome?
         HostDialPlan.selectBestCandidate(
             candidates: cands,
@@ -770,11 +777,11 @@ struct TailscaleDiscoverySessionTests {
             probeTimeoutSeconds: 1.0,
             cancellableProbe: { ep, pin, _, _, done in
                 if ep == tsV4 {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.003) {
+                    clockV6.after(ms: 3) {
                         done(.init(response: nil, hostFingerprint: nil, hostKeyMismatch: false, error: "enetunreach"))
                     }
                 } else {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.004) {
+                    clockV6.after(ms: 4) {
                         done(.init(
                             response: SignInResponse(.approved),
                             hostFingerprint: pin,
@@ -786,14 +793,12 @@ struct TailscaleDiscoverySessionTests {
                 }
                 return {}
             },
+            schedule: clockV6.timer,
             completion: { outcomeV6 = $0 }
         )
-        for _ in 0..<50 where outcomeV6 == nil {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        let fallbackElapsed = ContinuousClock.now - startedFallback
-        #expect(outcomeV6 == .selected(HostDialPlan.Candidate(endpoint: tsV6, boundInterfaceIndex: 0, isTailscale: true)))
-        #expect(fallbackElapsed < .milliseconds(350),
-                "Tailscale IPv6 fallback must launch immediately when IPv4 fails (took \(fallbackElapsed))")
+        // IPv4 fails after 3 ms and IPv6 answers 4 ms later.
+        await clockV6.advance(ms: 7)
+        #expect(outcomeV6 == .selected(HostDialPlan.Candidate(endpoint: tsV6, boundInterfaceIndex: 0, isTailscale: true)),
+                "Tailscale IPv6 fallback must launch immediately when IPv4 fails")
     }
 }
