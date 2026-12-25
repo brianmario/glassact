@@ -1366,10 +1366,7 @@ first negotiated codec whose encoder starts; START carries its id.
     surviving codec as a single region.
   - **High-refresh encoder tuning (`VideoRegionEncoder.setTargetFrameRate`):**
     `HostEngine` calls `setTargetFrameRate(highRefreshNegotiated ? 120 : 60)`
-    before `start(...)`. For `hz > 60`, `VTHEVCRegionEncoder` sets
-    `kVTCompressionPropertyKey_ExpectedFrameRate` so Apple Silicon's Media
-    Engine sustains its 120 Hz clock instead of DVFS-downclocking after ~1.5 s,
-    and `HybridRegionEncoder` lowers `NewPictureEffort.standard.minSuperblocks`
+    before `start(...)`. For `hz > 60`, `HybridRegionEncoder` lowers `NewPictureEffort.standard.minSuperblocks`
     from `2400` to `900` (matching `learnedPruneMinSuperblocks`) so half-5K
     (`1,840` SBs) slices stay on fast inter effort rather than falling back to
     full RDOQ+CDEF; 60 Hz sessions stay bit-identical.
@@ -1825,6 +1822,16 @@ clear.
     can't carry it settles at 34 instead of flapping.
   - A re-formed region starts under whichever ceiling is in effect, and
     turning the preference off restores 34 and the first wait.
+- **HEVC: quality or latency** (`VideoRegionEncoder.setLatencyPriority`):
+  VideoToolbox trades one for the other, so the preference decides.
+  - Balanced and Prefer Sharpness encode for quality, at any refresh rate.
+  - Prefer Smooth Motion sets `ExpectedFrameRate` (at least 120) and
+    `PrioritizeEncodingSpeedOverQuality`, on any link and at any refresh rate:
+    full 5K takes 27 ms a frame instead of 38, for 1.4–3 dB on text and
+    scrolls (BENCHMARKS "HEVC: quality or latency").
+  - VideoToolbox only reads them at a stream's start. A live region follows a
+    changed preference within a second by restarting its encoder in place
+    (`followLatencyPriority`: a new VIDEO_START and sync frame, no dissolve).
 - **Prefer smooth motion** (QUALITY preference 2, to a host advertising
   caps bit 3): while the link has no room (`LinkRoomPolicy`, the judgement
   the AV1 choice uses), the frame-QP ceiling loosens from 34 to

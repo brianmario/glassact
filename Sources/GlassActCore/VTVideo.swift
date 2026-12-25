@@ -44,6 +44,9 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var height = 0
     private var colorMode: ColorMode = .sRGB8
     private var targetFrameRate = 0
+    private var latencyPriority = false
+    /// What the running session was created with.
+    private var sessionLatencyPriority = false
     /// Last presentation time handed to VT (µs); PTS must strictly increase.
     private var lastPTSUS: Int64 = -1
     /// Claimed on VT's output thread when the parameter sets are extracted
@@ -96,6 +99,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// Whether VT accepted each knob (VTSessionSetProperty status).
     public private(set) var maxFrameQPAccepted = false
     public private(set) var constantQualityAccepted = false
+    public private(set) var latencyPriorityAccepted = false
 
 
     /// `callbackQueue` must be the host engine's confining queue (the
@@ -111,6 +115,14 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
 
     public func setTargetFrameRate(_ hz: Int) {
         targetFrameRate = hz
+    }
+
+    /// VideoToolbox reads these properties when a session's first frame is encoded: set later they
+    /// return success and change nothing (measured: the same output), so a live stream has to restart.
+    @discardableResult
+    public func setLatencyPriority(_ on: Bool) -> Bool {
+        latencyPriority = on
+        return session != nil && on != sessionLatencyPriority
     }
 
     public func start(width: Int, height: Int,
@@ -160,12 +172,18 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
                              value: realTime ? kCFBooleanTrue : kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering,
                              value: kCFBooleanFalse)
-        if targetFrameRate > 60 {
-            // Hints the Apple Silicon media engine DVFS governor to sustain its
-            // high-refresh operating point (without it, 5K half-height tandem
-            // HEVC downclocks from ~119 fps to ~93 fps after ~1.5 s).
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate,
-                                 value: targetFrameRate as CFNumber)
+        sessionLatencyPriority = latencyPriority
+        latencyPriorityAccepted = false
+        if latencyPriority {
+            // Both move the media engine to faster, coarser encoding: full 5K p50 38 -> 27 ms
+            // (28 with the rate alone), for 1.4-3 dB on text and scrolls (BENCHMARKS "HEVC:
+            // quality or latency"). The rate is a request for speed, not the screen's: a 60 Hz
+            // session gains as much from 120.
+            let rate = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate,
+                                            value: max(120, targetFrameRate) as CFNumber)
+            let speed = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                                             value: kCFBooleanTrue)
+            latencyPriorityAccepted = rate == noErr && speed == noErr
         }
         if chroma444 {
             chroma444Accepted = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,

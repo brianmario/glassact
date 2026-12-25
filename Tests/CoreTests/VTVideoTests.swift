@@ -180,6 +180,23 @@ import GlassActTestSupport
 
     /// The frame-QP ceiling can change on a running session (prefer
     /// sharpness switches it as link headroom comes and goes).
+    /// Prefer Smooth Motion's speed settings are only read at a session's start, so a running
+    /// stream says it needs a new one; the same setting again, or a stopped encoder, doesn't.
+    @Test func latencyPriorityAppliesAtStartAndAsksForARestartAfter() {
+        let encoder = VTHEVCRegionEncoder(callbackQueue: DispatchQueue(label: "vt.latency.test"))
+        #expect(!encoder.setLatencyPriority(false))
+        #expect(encoder.start(width: 640, height: 360) { _, _, _ in })
+        #expect(!encoder.latencyPriorityAccepted, "quality is the default")
+        #expect(encoder.setLatencyPriority(true), "a running stream has to restart")
+        #expect(!encoder.setLatencyPriority(false), "back to what it runs with")
+        encoder.stop()
+        #expect(!encoder.setLatencyPriority(true), "nothing runs")
+        #expect(encoder.start(width: 640, height: 360) { _, _, _ in })
+        #expect(encoder.latencyPriorityAccepted)
+        #expect(!encoder.setLatencyPriority(true))
+        encoder.stop()
+    }
+
     @Test func maxFrameQPChangesAtRuntime() {
         let encoder = VTHEVCRegionEncoder(callbackQueue: DispatchQueue(label: "vt.qp.test"))
         #expect(encoder.start(width: 640, height: 360) { _, _, _ in })

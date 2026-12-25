@@ -54,6 +54,12 @@ public protocol VideoRegionEncoder: AnyObject {
     /// so slow GPUs trade frame rate rather than sharpness when requested.
     /// Runtime. Default no-op.
     func setPreferSharpness(_ on: Bool)
+    /// Prefer Smooth Motion (§4.6): encode as fast as the hardware can, trading quality for every
+    /// millisecond, on any link. Set before `start(...)`; the encoder may only read it there.
+    /// Returns true when a stream already running needs a new encoder to follow the change.
+    /// Default no-op: only VideoToolbox's HEVC has the choice.
+    @discardableResult
+    func setLatencyPriority(_ on: Bool) -> Bool
     /// The Viewer shows reduced frames (`WireCaps.videoReducedFrames`, §4.6): the encoder may code
     /// a region's video smaller than the region, its frames scaled up by the decoder. Set before
     /// the region's first frame. Default no-op: only Glass Act's AV1 codes them.
@@ -64,8 +70,7 @@ public protocol VideoRegionEncoder: AnyObject {
     func setColorMode(_ mode: ColorMode)
     /// Target capture/delivery refresh rate in Hz (e.g. 60 or 120): set before
     /// `start(...)` so encoders can scale speed/effort thresholds (e.g. Hybrid
-    /// AV1's `NewPictureEffort.minSuperblocks` on half-5K 120 Hz tandem slices,
-    /// and VideoToolbox's `ExpectedFrameRate` media-engine clock hint).
+    /// AV1's `NewPictureEffort.minSuperblocks` on half-5K 120 Hz tandem slices).
     /// Default no-op.
     func setTargetFrameRate(_ hz: Int)
     /// Thin-link Rung 1 recovery (§3.7, §4.6): requests a compact `~15–25 KB`
@@ -131,6 +136,8 @@ public extension VideoRegionEncoder {
     func setMaxFrameQP(_ qp: Int?) {}
     func setSmoothMotion(_ on: Bool) {}
     func setPreferSharpness(_ on: Bool) {}
+    @discardableResult
+    func setLatencyPriority(_ on: Bool) -> Bool { false }
     func setReducedFrames(_ allowed: Bool) {}
     func setColorMode(_ mode: ColorMode) {}
     func setTargetFrameRate(_ hz: Int) {}

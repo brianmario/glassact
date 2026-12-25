@@ -388,7 +388,9 @@ the numbers and the reasoning.
 | LAN lossless-first motion gate (`CrispMotionGate`: automatic on eligible LAN in `Balanced` & `Prefer Sharpness`; off in `Prefer Smooth Motion` and WAN) | kept (zero wire/UI changes; `GLASSACT_NO_CRISP_LAN=1` kill switch; initial prototype fixed stale repaint drops, Pass-1 owed deferrals, slow-start deferrals, and 60 s cold-start capacity latch) | 5K 200 Mbit/s LAN (`--video hybrid`, 30 s traces, M4 Pro): `Balanced` cuts video coverage `scroll-win` **99.2 → 2.5 %** (0 drops, Viewer video CPU **31× less**), `ide` **97.9 → 12.8 %** (9× less), `tabs` **96.3 → 26.1 %**, `cursor-drag` **40.3 → 16.0 %**, `window-open-close` **76.8 → 32.3 %**, `app-switch` **85.2 → 46.1 %**, `typing-cc` **9.9 → 4.2 %**; `Prefer Sharpness` reaches **0.0 % video** on `typing-cc`, `tabs` (Viewer CPU **73× less**), and `ide` (**7/7 exact in 50 ms**, **18× less**), `cursor-drag` **11.2 %** (3/3 exact in 0 ms), `scroll-win` **17.7 %**; heavy motion (`maps`, `photos`, `images-scroll`, `movie`) hands off cleanly to AV1 (0 ms queue p95); 3 Mbit/s WAN & 5 Mbit/s low-RTT adversarial stress unchanged/improved; faulted goldens byte-identical | [entry](#lan-lossless-first-motion-gating-crispmotiongate-2026-12-11) |
 | 10-bit AV1 CPU/SIMD speedups (`perf/av1-10bit`, zero wire changes): `motion.rs` `pack8_u16` + ID-keyed `GOLDEN_FRAME` hash cache (`av1enc_motion_set_ids`), range-checked `i16x8` `inv_txfm2d_10` (`W10`), NEON/SSE4.1 `add_residual_sample`, NEON `dequant_i32_bd`, `I420_10Converter` SIMD4/10-band, and `x86_64` SSE4.1 `deblock` + `cdef` (`lf_sse.rs`, `sse.rs`) | kept (`Metal`-fused `RGB10A2 → I420_10 + proxy8` not built: `k_proxy8` is only ~0.3 ms GPU and CPU `I420_10Converter` is `0.637 ms` parallel without a 59 MB copy or GPU queue stall) | bit-identical streams (`srgb` `9c062d68376040f8`, `10bit` `269c6d569bb64ba3`, `hdr` `797219f90f5cd84e`); M4 Pro 5K `video`: `10bit` `av1seq` **47.2 → 51.7 fps** (`deciding them` **10.34 → 6.94 ms**, `OwnAV1` **12.24 → 11.07 ms**), `hdr` **61.6 → 63.8 fps** (`OwnAV1` **9.81 → 8.65 ms**), `srgb` **54.8 → 60.7 fps**; 5K `pace` 60 Hz `10bit` **48.0 → 51.0–53.3 fps** (`ticks late` **26 → 0**, `engine's tick` **8.23 → 5.56–6.12 ms**), `hdr` **43.3 → 55.3 fps** (`ticks late 0`); 5K `movie` 120 Hz `10bit` **52.0 → 60.7 fps** (matches 8-bit `60.7 fps`); 5K `I420_10Converter` fwd **0.755 → 0.637 ms** / inv **0.955 → 0.678 ms**; `x86_64` Rosetta 1080p postfilter `deblock` **4.0×** (`9.01 → 2.23 ms` 8b, `9.32 → 2.34 ms` 10b) and `cdef` **21.3–21.4×** (`117.4–117.9 → 5.50 ms`) | [entry](#10-bit-av1-cpussimd-speedups-motion-hash-cache-16-bit-itx-residual-i420_10-and-x86_64-sse41-postfilters-2026-12-14) |
 | 5K @ 120 Hz 2-region spatial tandem (`feat/5k-120fps-tandem`, `WireCaps.videoMultiRegion = 1 << 26`): top 22 tile rows VT HEVC + bottom 23 tile rows Glass Act Hybrid AV1, `VideoRegionEncoder.setTargetFrameRate` (`ExpectedFrameRate = 120` on VT + `minSuperblocks = 900` on Hybrid at `> 60 Hz`), 2-slot concurrent VT decode + single-pass Metal compositor, LAN-RTT cold-start gate | kept (horizontal 22/23 split; `GLASSACT_NO_TANDEM=1` opt-out; 60 Hz & 2 Mbit/s thin links unchanged) | M4 Pro 5K `pace` @ 120 Hz (idle load 1.7–2.4): `movie` sRGB solo `57.3` HEVC / `60.7` Hybrid → **`112.0` (180 f) / `118.7` fps (540 f, 4.5 s)** (`HEVC 119.1`, `Hybrid 118.7`, p50 `20.9 / 17.6 ms`, `1.42 ms` tick, 0 late); `movie` HDR10 solo `56.7 / 66.0` → **`109.3` (180 f) / `111.6` fps (540 f)** (`43.2 KB/f`); `video` HDR10 solo `54.0 / 54.7` → **`110.0` fps** (`70.8 KB/f`); warm back-to-back matrix (load 3.4–8.9): `movie` sRGB `49.3 / 61.3 → 91.3–98.2 fps`, HDR10 `51.3 / 60.7 → 94.0–98.4 fps`, `video` sRGB `50.7 / 51.3 → 95.3 fps` (−18 % B), `video` HDR10 `52.0 / 54.0 → 97.3 fps`; 5K `replay --capture-hz 120 --present-frames 120`: Host enc p50 **23.5 / 31.9 → 18.5 ms** (sRGB), **33.1 → 20.3 ms** (HDR10), 2-slot `native VT + Metal` **`4.310 ms`** sRGB (**4.05×** vs BGRA IOSurface `17.461 ms`, render `0.904 ms`) / **`4.561 ms`** HDR10 (**3.18×** vs `14.492 ms`), all faulted goldens byte-exact (`PSNR 43.50 dB`, `SSIM 0.9818`), 2 Mbit/s thin-link bit-identical to `--no-tandem` | [entry](#5k--120-hz-spatial-tandem-concurrent-vt-hevc--hybrid-av1-and-2-slot-metal-compositing-2026-12-14) |
-| `VTHEVCRegionEncoder` CPU `vImage` BGRA→NV12 input & `kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality` at 120 Hz; vertical 50/50 split | measured, not kept | on 5K `movie` sRGB 540 f @ 120 Hz, `kVTCompressionPropertyKey_ExpectedFrameRate = 120` alone already lifted sustained HEVC from `93.3 → 119.1 fps` (`118.7` combined) with zero quality compromise, zero Intel CPU conversion cost, and zero color-matrix drift; `vt-nv12` matched `119.1 fps` without raising combined fps, and `PrioritizeEncodingSpeedOverQuality` shaved ~2.6 ms p50 at potential quality cost; vertical split gained +8 fps on bottom-heavy `video` sRGB (`103.3` vs `95.3`) but lost contiguous zero-copy `regionPixels` slices | [entry](#5k--120-hz-spatial-tandem-concurrent-vt-hevc--hybrid-av1-and-2-slot-metal-compositing-2026-12-14) |
+| HEVC `ExpectedFrameRate = 120` + `PrioritizeEncodingSpeedOverQuality` only under Prefer Smooth Motion (`setLatencyPriority`), off otherwise | kept (was: the rate alone for every 120 Hz Viewer) | M4 Pro full 5K 60 Hz p50 38 → 27 ms with both; the rate alone cost `scroll-win` 42.5 → 40.4 dB, `ide` 46.7 → 45.2 dB (+12 % bytes), `typing-cc` 42.9 → 39.8 dB (+35 %); `movie` unchanged | [entry](#hevc-quality-or-latency-the-120-hz-hint-cost-143-db-2026-12-25) |
+| VideoToolbox low-latency rate control for latency at 5K | rejected | full 5K `movie`: 31 fps, p50 50 ms against 40 fps, 34 ms with 2 waiting | [entry](#hevc-quality-or-latency-the-120-hz-hint-cost-143-db-2026-12-25) |
+| `VTHEVCRegionEncoder` CPU `vImage` BGRA→NV12 input & `kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality` at 120 Hz; vertical 50/50 split | measured, not kept | on 5K `movie` sRGB 540 f @ 120 Hz, `kVTCompressionPropertyKey_ExpectedFrameRate = 120` alone already lifted sustained HEVC from `93.3 → 119.1 fps` (`118.7` combined) with (wrongly: quality wasn't scored, see [HEVC: quality or latency](#hevc-quality-or-latency-the-120-hz-hint-cost-143-db-2026-12-25)) zero quality compromise, zero Intel CPU conversion cost, and zero color-matrix drift; `vt-nv12` matched `119.1 fps` without raising combined fps, and `PrioritizeEncodingSpeedOverQuality` shaved ~2.6 ms p50 at potential quality cost; vertical split gained +8 fps on bottom-heavy `video` sRGB (`103.3` vs `95.3`) but lost contiguous zero-copy `regionPixels` slices | [entry](#5k--120-hz-spatial-tandem-concurrent-vt-hevc--hybrid-av1-and-2-slot-metal-compositing-2026-12-14) |
 
 **Rate control and transport**
 
@@ -488,6 +490,54 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### HEVC: quality or latency (the 120 Hz hint cost 1.4–3 dB) (2026-12-25)
+
+Apple M4 Pro, macOS 27, Release `glassact-bench`. `VTHEVCRegionEncoder` set
+`kVTCompressionPropertyKey_ExpectedFrameRate = 120` for every 120 Hz Viewer, to stop a slowdown
+to 93 fps in the tandem's HEVC half (2026-12-14). Only speed and bytes were measured then.
+
+**Quality, without → with the rate** (`vquality`, uncapped, `--skip 300`; the output is
+deterministic, so load doesn't matter). The first three rows are the tandem's half, `--rows 1408
+--every 8.333`: 60 Hz captures restamped to 120 Hz.
+
+| trace | PSNR | SSIMULACRA2 (frames scored) | bytes |
+|---|---|---|---|
+| `scroll-win`, 300 f | 42.45 → 40.43 dB | 78.4 → 75.7 (15) | +2 % |
+| `ide`, 300 f | 46.70 → 45.22 dB | 83.3 → 80.4 (15) | +12 % |
+| `typing-cc`, 60 f (`--skip 60`) | 42.88 → 39.79 dB | 80.7 → 74.4 (2) | +35 % |
+| `scroll-win`, full 5K, 60 f | 45.36 → 43.99 dB | 76.5 → 73.7 (2) | +27 % |
+| `scroll-win`, full 5K, 8 Mbit/s cap, 60 f | 42.42 → 39.11 dB | 69.1 → 56.9 (2) | +15 % |
+
+- `movie` (150 f) doesn't change: 45.44 → 45.41 dB at the same bytes.
+- The loss is largest after a key frame (3.0–3.4 dB over the first 30 frames) and stays: 1.2–1.7 dB
+  over frames 120–299.
+- At a fixed QP 28 it is still 2.2–2.4 dB at about the same bytes, so it isn't rate control: the
+  encoder seems to change to a faster, coarser mode. Lower rates lose less, but 61 still loses ~2 dB.
+
+**Speed** (`pace --pending 3`, `movie`, p50, load 4–8):
+
+| | neither | rate alone | speed alone | both |
+|---|---|---|---|---|
+| full 5K, 60 Hz | 38.0 ms | 28.4 ms | 33.9 ms | **26.9 ms** |
+| tandem's HEVC half, 120 Hz | 20.1 ms | 20.2 ms | 17.7 ms | **17.7 ms** |
+| full 5K HDR10, 60 Hz | 34.2 ms | 25.4 ms | – | **24.3 ms** |
+| tandem's HEVC half HDR10, 120 Hz | 19.8 ms | 20.0 ms | – | **18.5 ms** |
+
+- Frame rate is the same in every column: 59 fps at 60 Hz, 117–119 fps for the tandem's half.
+- With the rate set, speed priority changes no quality on `scroll-win`: both are 36.80 / 37.12 / 38.70 dB.
+- **The slowdown to 93 fps didn't come back** without the rate (118–119 fps over 5 s). It was seen at
+  load 1.7–2.4 and these ran at 4 and over, so it isn't ruled out on an idle Mac.
+- Set on a running session, both properties return success and change nothing.
+
+**Kept:** the preference decides. Balanced and Prefer Sharpness set neither; Prefer Smooth Motion sets
+both, for 60 Hz Viewers too. A 120 Hz Viewer on Balanced gains the quality and gives up ~10 ms at full
+5K; under Prefer Smooth Motion a full 5K frame is 1.5 ms sooner than before.
+
+**Rejected:** VideoToolbox's low-latency rate control (`pace --low-latency`): full 5K at 31 fps, p50 50 ms.
+
+Reproduce with `vquality` / `pace --codec hevc|tandem`, with and without `--latency-priority` (both
+properties; the rate alone was measured before this change).
 
 ### A `GSC4` frame waiting for the rANS queue could be overwritten by a later one (2026-12-24)
 
@@ -2060,8 +2110,8 @@ doubles full-5K throughput into the 100–120 fps regime in both 8-bit sRGB/P3 a
    `kVTCompressionPropertyKey_ExpectedFrameRate`, M4 Pro's HEVC Media Engine ran `5120×1408` at
    `113.3 fps` for ~1.5 s then downclocked to `93.3 fps` (p50 `26.9 ms`) over 4.5 s (540 frames).
    Setting `ExpectedFrameRate = targetFrameRate` when `hz > 60` sustained **`119.1 fps`**
-   (`536 / 540` frames, p50 `20.9 ms`, p95 `22.0 ms`) in sRGB and **`115.1 fps`** in HDR10 with
-   zero quality compromise. Alternatives tested and rejected over 540 frames (`5K movie` sRGB):
+   (`536 / 540` frames, p50 `20.9 ms`, p95 `22.0 ms`) in sRGB and **`115.1 fps`** in HDR10
+   (its quality wasn't scored: see the 2026-12-25 entry). Alternatives tested and rejected over 540 frames (`5K movie` sRGB):
    - CPU `vImage` BGRA→NV12 input (`--vt-nv12`): matched `119.1 fps` (p50 `18.4 ms`, `118.2`
      combined) without beating `ExpectedFrameRate = 120` alone (`118.7` combined), so skipped to
      avoid extra Intel CPU cost and color-matrix risk.

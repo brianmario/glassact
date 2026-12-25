@@ -1206,6 +1206,8 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     }
 
     var codecID: UInt8 { inner.codecID }
+    @discardableResult
+    func setLatencyPriority(_ on: Bool) -> Bool { inner.setLatencyPriority(on) }
     var maxPendingFrames: Int { inner.maxPendingFrames }
     var adaptiveEffortTier: Int { inner.adaptiveEffortTier }
     var isComputeOverloaded: Bool { inner.isComputeOverloaded }

@@ -32,6 +32,8 @@ let paceCommand = Command(
         .int("qindex", "<1-255>", 1...255, "with --codec hybrid/tandem: every picture at this qindex (HybridRegionEncoder.fixedQindex; a mostly-new picture's fast offset on top), not the rate controller's"),
         .int("gsc-q", "<1-63>", 1...63, "with --codec gsc4: every frame at this quantizer (1-63), no rate control"),
         .int("gsc-effort", "<0-2>", 0...2, "with --codec gsc4: pin GSC4 encoder effort tier (0 = full 4:4:4 default, 1 = fast, 2 = fastest; default adaptive)"),
+        .bool("low-latency", "with --codec hevc: VideoToolbox's low-latency rate control"),
+        .bool("latency-priority", "with --codec hevc/tandem: HEVC as Prefer Smooth Motion sets it (setLatencyPriority: speed over quality)"),
         .choice("colour", I420Converter.Colour.allCases.map(\.rawValue), "with --codec hybrid/tandem: the pictures' conversion (default bt709Full, the live encoder's; av1seq's is bt709Video)"),
         .choice("color", ["srgb", "p3", "10bit", "hdr"], "color mode: srgb (default), p3, 10bit, hdr"),
         .bool("reduced", "with --codec hybrid/tandem: the Viewer shows reduced frames (WireCaps.videoReducedFrames), so runs of video softer than the region may be coded at half size (ReducedFramesPolicy)"),
@@ -86,9 +88,10 @@ func runPace(_ opts: Options) throws {
     let encoder: any VideoRegionEncoder
     switch codec {
     case "hevc":
-        let hevc = VTHEVCRegionEncoder(callbackQueue: queue)
+        let hevc = VTHEVCRegionEncoder(callbackQueue: queue, lowLatency: opts.has("low-latency"))
         hevc.setColorMode(colorMode)
         hevc.setTargetFrameRate(targetHz)
+        hevc.setLatencyPriority(opts.has("latency-priority"))
         encoder = hevc
     case "gsc4":
         guard GSCRegionEncoder.isAvailable else { throw BenchError("--codec gsc4 needs an Apple-silicon Metal 3.1 GPU") }
@@ -263,6 +266,7 @@ private func runPaceTandem(_ opts: Options, frames: [UnsafeMutableRawBufferPoint
     let hevc = VTHEVCRegionEncoder(callbackQueue: queue)
     hevc.setColorMode(colorMode)
     hevc.setTargetFrameRate(targetHz)
+    hevc.setLatencyPriority(opts.has("latency-priority"))
     let colour = opts.string("colour").flatMap(I420Converter.Colour.init(rawValue:)) ?? .bt709Full
     let hybrid = HybridRegionEncoder(callbackQueue: queue, colour: colour)
     hybrid.setColorMode(colorMode)
