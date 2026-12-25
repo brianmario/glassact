@@ -768,7 +768,7 @@ struct SettingsSheet: View {
                 } header: {
                     Text("Picture & Slow Network")
                 } footer: {
-                    Text("Color automatically uses Display P3 on wide-gamut displays with no extra bandwidth; 10-bit Color and HDR use more bandwidth (works with HEVC Main10 or 10-bit AV1 on up-to-date hosts). Balanced keeps text crisp at fewer frames per second. Sharp Text also keeps moving content sharper when the network has room. Smooth Motion lets moving content soften so more frames get through. AV1 is experimental. "
+                    Text("Color automatically uses Display P3 on wide-gamut displays with no extra bandwidth; 10-bit Color and HDR use more bandwidth (works with HEVC Main10 or 10-bit AV1 on up-to-date hosts). Balanced keeps text crisp at fewer frames per second. Sharp Text also keeps moving content sharper when the network has room. Smooth Motion lets moving content soften so it arrives sooner and more frames get through. AV1 is experimental. "
                          // (with AV1 hardware, older Macs' AV1 decodes here too; without, only an up-to-date Mac's)
                          + (VTRegionDecoder.canDecodeAV1
                             ? "AV1 keeps text sharper than HEVC and needs a Mac with Apple silicon; from an up-to-date one, it also uses less bandwidth."

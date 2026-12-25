@@ -22,6 +22,10 @@ let videoQualityCommand = Command(
         .int("av1-target-pct", "<n>", 10...100, "AV1 aims at n % of the cap, as the Host does under a link cap (default 40, as in the product)"),
         .int("mbit", "<n>", 1...200, "target average bitrate in Mbit/s (default 3)"),
         .int("kbit", "<n>", 50...200_000, "target average bitrate in kbit/s (overrides --mbit; thin links)"),
+        .bool("uncapped", "no bitrate cap, as the Host on a link that never pushed back: the encoder's own base rate, no DataRateLimits"),
+        .bool("latency-priority", "HEVC as Prefer Smooth Motion sets it (setLatencyPriority: speed over quality)"),
+        .string("every", "<ms>", "stamp the frames this far apart instead of by the trace's clock (8.333: a screen changing at 120 Hz)"),
+        .int("rows", "<px>", 64...8192, "only the trace's top rows (1408 of 5K: the tandem's HEVC half)"),
         .int("submit-fps", "<n>", 1...60, "submit at most this many frames per second of trace time — what newest-wins pacing does on a thin link (default: every trace frame)"),
         .bool("settle-sync", "make the first settle resubmission a keyframe: the re-sharpen a quiet screen could get"),
         .bool("from-black", "start from a blank keyframe, so the content arrives as inter frames — a session whose first capture was empty (a virtual display coming online)"),
@@ -50,7 +54,14 @@ let videoQualityCommand = Command(
 )
 
 func cmdVideoQuality(_ reader: ScapReader, traceName: String, opts: Options) throws {
-    let srcW = reader.header.width, srcH = reader.header.height
+    // `--rows` crops: frames are read whole, and their first `srcH` rows used.
+    let srcW = reader.header.width, traceH = reader.header.height
+    let srcH = min(traceH, opts.int("rows", traceH))
+    if opts.has("rows"), opts.has("mix") { throw BenchError("--rows doesn't apply to --mix") }
+    let everyUS = try opts.string("every").map { text in
+        guard let ms = Double(text), ms > 0 else { throw BenchError("--every: a number of ms") }
+        return ms * 1000
+    }
     let canvasW = opts.int("width", srcW) & ~1
     let canvasH = (srcH * canvasW / srcW) & ~1
     let pct = opts.int("scale", 100)
@@ -66,7 +77,7 @@ func cmdVideoQuality(_ reader: ScapReader, traceName: String, opts: Options) thr
     let ssimu2 = try SSIMULACRA2Scorer.make(setting: opts.string("ssimulacra2"))
     let ssimu2Every = opts.int("ssimulacra2-every", 5)
 
-    let src = UnsafeMutableRawBufferPointer.allocate(byteCount: srcW * srcH * 4, alignment: 64)
+    let src = UnsafeMutableRawBufferPointer.allocate(byteCount: srcW * traceH * 4, alignment: 64)
     let canvas = UnsafeMutableRawBufferPointer.allocate(byteCount: canvasW * canvasH * 4, alignment: 64)
     let enc = UnsafeMutableRawBufferPointer.allocate(byteCount: encW * encH * 4, alignment: 64)
     let decoded = UnsafeMutableRawBufferPointer.allocate(byteCount: canvasW * canvasH * 4, alignment: 64)
@@ -99,6 +110,7 @@ func cmdVideoQuality(_ reader: ScapReader, traceName: String, opts: Options) thr
         hevc.capWithVBV = opts.has("cqf-vbv")
         hevc.realTime = !opts.has("no-realtime")
         hevc.chroma444 = opts.has("chroma444")
+        hevc.setLatencyPriority(opts.has("latency-priority"))
     }
     let submitW = encW, submitH = encH, outW = encW, outH = encH
     let delivered = DispatchSemaphore(value: 0)
@@ -115,13 +127,13 @@ func cmdVideoQuality(_ reader: ScapReader, traceName: String, opts: Options) thr
         delivered.signal()
     }) else { throw BenchError("\(VideoCodec.name(codec)) encoder failed to start at \(encW)×\(encH)") }
     defer { encoder.stop() }
-    encoder.setBitrateCap(bitrate)
+    encoder.setBitrateCap(opts.has("uncapped") ? nil : bitrate)
     if av1, opts.has("max-qp") { encoder.setMaxFrameQP(opts.int("max-qp", 34)) }
     let decoder: any VideoRegionDecoder = av1 ? AOMRegionDecoder() : VTRegionDecoder()
     var decoderStarted = false
 
     print("vquality: \(traceName)")
-    print("  canvas \(canvasW)×\(canvasH), encode \(encW)×\(encH) (\(pct)%), target \(bitrate / 1_000) kbit/s, "
+    print("  canvas \(canvasW)×\(canvasH), encode \(encW)×\(encH) (\(pct)%), target \(opts.has("uncapped") ? "the encoder's base (uncapped)" : "\(bitrate / 1_000) kbit/s"), "
           + "submit \(submitIntervalUS.map { "≤ \(1_000_000 / $0) fps" } ?? "every frame"), "
           + "codec \(VideoCodec.name(codec))"
           + (hevc.map { hevc in
@@ -129,6 +141,7 @@ func cmdVideoQuality(_ reader: ScapReader, traceName: String, opts: Options) thr
               + ", max-qp \(hevc.maxFrameQP.map(String.init) ?? "none") \(hevc.maxFrameQPAccepted ? "accepted" : "REFUSED")"
               + (opts.has("cqf") ? ", cqf \(opts.int("cqf", 0)) \(hevc.constantQualityAccepted ? "accepted" : "REFUSED")"
                  + (hevc.capWithVBV ? " (VBV cap)" : "") : "")
+              + (opts.has("latency-priority") ? ", latency priority \(hevc.latencyPriorityAccepted ? "accepted" : "REFUSED")" : "")
               + (opts.has("chroma444") ? ", chroma 4:4:4 \(hevc.chroma444Accepted ? "accepted" : "REFUSED")" : "")
           } ?? ", max-qp \(opts.int("max-qp", VTHEVCRegionEncoder.defaultMaxFrameQP)) (HEVC scale)"
                + ", aiming at \(opts.int("av1-target-pct", 40)) % of the cap")
@@ -236,7 +249,7 @@ func cmdVideoQuality(_ reader: ScapReader, traceName: String, opts: Options) thr
             guard let meta = try reader.readFrame(rects: &rects, into: src) else { break }
             let first = firstTraceUS ?? meta.timestampUS
             firstTraceUS = first
-            traceUS = (meta.timestampUS &- first) + (fromBlack ? 16_667 : 0)
+            traceUS = (everyUS.map { UInt64(Double(k) * $0) } ?? (meta.timestampUS &- first)) + (fromBlack ? 16_667 : 0)
             resample(src, srcW, srcH, into: canvas, canvasW, canvasH)
         }
         // Newest-wins pacing: the first capture at or after the deadline goes.
@@ -287,7 +300,7 @@ func cmdVideoQuality(_ reader: ScapReader, traceName: String, opts: Options) thr
     let ssimu2Scores = try ssimu2?.scoreAll() ?? []
 
     let n = sizes.count
-    let seconds = max(Double(traceUS) / 1_000_000, Double(n) / 60)
+    let seconds = max(Double(traceUS) / 1_000_000, Double(n) * (everyUS ?? 1_000_000 / 60) / 1_000_000)
     let mbps = Double(sizes.reduce(0, +)) * 8 / seconds / 1_000_000
     let meanSize = Double(sizes.reduce(0, +)) / Double(n)
     let sd = (sizes.map { (Double($0) - meanSize) * (Double($0) - meanSize) }.reduce(0, +) / Double(n)).squareRoot()
@@ -299,6 +312,16 @@ func cmdVideoQuality(_ reader: ScapReader, traceName: String, opts: Options) thr
                  ssims.reduce(0, +) / Double(ssims.count), pctl(sortedS, 5), sortedS.first ?? 0,
                  sortedP.isEmpty ? .infinity : sortedP.reduce(0, +) / Double(sortedP.count),
                  sortedP.isEmpty ? .infinity : pctl(sortedP, 5)))
+    // By frame: a slow start and a steady loss are different problems.
+    let windows = [0..<30, 30..<60, 60..<120, 120..<Int.max].compactMap { w -> String? in
+        let i = w.clamped(to: 0..<n)
+        guard !i.isEmpty else { return nil }
+        let p = psnrs[i].filter(\.isFinite)
+        return String(format: "%d-%d: %.2f dB %.4f %.1f KB", i.lowerBound, i.upperBound - 1,
+                      p.isEmpty ? .infinity : p.reduce(0, +) / Double(p.count),
+                      ssims[i].reduce(0, +) / Double(i.count), Double(sizes[i].reduce(0, +)) / Double(i.count) / 1024)
+    }
+    print("  by frame (PSNR, SSIM, size)  " + windows.joined(separator: "  "))
     if !ssimu2Frames.isEmpty {
         let sampled = ssimu2Frames.map { ssimu2Scores[$0] }.sorted()
         print(String(format: "  SSIMULACRA2 mean %.2f  p5 %.2f  min %.2f   (%d of %d frames)",

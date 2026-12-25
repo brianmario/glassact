@@ -538,8 +538,10 @@ extension HostEngine {
             let gen1 = regionGeneration
             hevcEnc.setColorMode(colorMode)
             hevcEnc.setTargetFrameRate(targetHz)
+            hevcEnc.setLatencyPriority(policyPreferSmoothness)
             av1Enc.setColorMode(colorMode)
             av1Enc.setTargetFrameRate(targetHz)
+            av1Enc.setLatencyPriority(policyPreferSmoothness)
             let ok0 = hevcEnc.start(width: w, height: h0, onFrame: { [weak self] data, sync, config in
                 self?.videoEncoderDelivered(slotIndex: 0, generation: gen0, data: data, sync: sync, config: config)
             })
@@ -572,6 +574,7 @@ extension HostEngine {
                 guard let encoder = factory(codec) else { continue }
                 encoder.setColorMode(colorMode)
                 encoder.setTargetFrameRate(targetHz)
+                encoder.setLatencyPriority(policyPreferSmoothness)
                 if encoder.start(width: w, height: h, onFrame: { [weak self] data, sync, config in
                     self?.videoEncoderDelivered(slotIndex: 0, generation: generation, data: data, sync: sync, config: config)
                 }) {
@@ -784,8 +787,10 @@ extension HostEngine {
             let gen1 = gen0 &+ 1
             hevcEnc.setColorMode(colorMode)
             hevcEnc.setTargetFrameRate(targetHz)
+            hevcEnc.setLatencyPriority(policyPreferSmoothness)
             av1Enc.setColorMode(colorMode)
             av1Enc.setTargetFrameRate(targetHz)
+            av1Enc.setLatencyPriority(policyPreferSmoothness)
             let ok0 = hevcEnc.start(width: r.w, height: h0, onFrame: { [weak self] data, sync, config in
                 self?.videoEncoderDelivered(slotIndex: 0, generation: gen0, data: data, sync: sync, config: config)
             })
@@ -847,6 +852,7 @@ extension HostEngine {
         let generation = regionGeneration &+ 1
         encoder.setColorMode(colorMode)
         encoder.setTargetFrameRate(targetHz)
+        encoder.setLatencyPriority(policyPreferSmoothness)
         guard encoder.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
             self?.videoEncoderDelivered(slotIndex: 0, generation: generation, data: data, sync: sync, config: config)
         }) else {
@@ -871,6 +877,40 @@ extension HostEngine {
         onVideoCodecChanged?(best)
         traceDrag("region codec upgrade tick=\(videoTickCounter) codec=\(best) bytesOut=\(stats.bytesOut)")
         submitInitialFrames()
+    }
+
+    /// Restarts a live region's encoder when it can only follow a changed latency preference from a
+    /// new stream (`setLatencyPriority`). The Viewer's preference arrives after the first region may
+    /// have formed, and full-screen video may never dissolve it.
+    ///
+    /// In place, as `upgradeRegionCodec`; judged once a second, so flipping the setting back and
+    /// forth costs one sync frame a second at most.
+    func followLatencyPriority(nowUS: UInt64) {
+        guard regionActive, upgradesLiveRegions, videoRecoveryRung == 0, !regionUpgradeFailed,
+              let factory = videoEncoderFactory else { return }
+        for s in 0..<regionActiveCount
+        where regionSlots[s].active && regionSlots[s].encoder?.setLatencyPriority(policyPreferSmoothness) == true {
+            let codec = regionSlots[s].codec, r = regionSlots[s].pixelRect
+            let generation = regionGeneration &+ 1
+            guard let encoder = factory(codec) else { continue }
+            encoder.setColorMode(colorMode)
+            encoder.setTargetFrameRate(highRefreshNegotiated ? 120 : 60)
+            encoder.setLatencyPriority(policyPreferSmoothness)
+            guard encoder.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
+                self?.videoEncoderDelivered(slotIndex: s, generation: generation, data: data, sync: sync, config: config)
+            }) else {
+                regionUpgradeFailed = true // the stream it has goes on
+                return
+            }
+            regionSlots[s].encoder?.stop()
+            if regionSlots[s].startSent { regionSlots[s].shownGeneration = regionSlots[s].generation }
+            regionGeneration = generation
+            regionSlots[s].generation = generation
+            beginRegionStream(slotIndex: s, encoder: encoder, codec: codec, nowUS: nowUS)
+            stats.videoLatencyRestarts += 1
+            traceDrag("region latency restart slot=\(s) tick=\(videoTickCounter) low=\(policyPreferSmoothness)")
+            _ = submitTickFrames(want0: s == 0, sync0: s == 0, want1: s == 1, sync1: s == 1)
+        }
     }
 
     /// Hitlessly steps a live single-region `GSC4` stream down to 2-region spatial tandem (when
@@ -911,8 +951,10 @@ extension HostEngine {
                 let gen1 = gen0 &+ 1
                 hevcEnc.setColorMode(colorMode)
                 hevcEnc.setTargetFrameRate(targetHz)
+                hevcEnc.setLatencyPriority(policyPreferSmoothness)
                 av1Enc.setColorMode(colorMode)
                 av1Enc.setTargetFrameRate(targetHz)
+                av1Enc.setLatencyPriority(policyPreferSmoothness)
                 let ok0 = hevcEnc.start(width: r.w, height: h0, onFrame: { [weak self] data, sync, config in
                     self?.videoEncoderDelivered(slotIndex: 0, generation: gen0, data: data, sync: sync, config: config)
                 })
@@ -969,6 +1011,7 @@ extension HostEngine {
             guard let encoder = factory(codec) else { continue }
             encoder.setColorMode(colorMode)
             encoder.setTargetFrameRate(targetHz)
+            encoder.setLatencyPriority(policyPreferSmoothness)
             if encoder.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
                 self?.videoEncoderDelivered(slotIndex: 0, generation: generation, data: data, sync: sync, config: config)
             }) {
@@ -1042,6 +1085,7 @@ extension HostEngine {
             guard let encoder = factory(codec) else { continue }
             encoder.setColorMode(colorMode)
             encoder.setTargetFrameRate(targetHz)
+            encoder.setLatencyPriority(policyPreferSmoothness)
             if encoder.start(width: slotRect.w, height: slotRect.h, onFrame: { [weak self] data, sync, config in
                 self?.videoEncoderDelivered(slotIndex: overloadedSlot, generation: generation, data: data, sync: sync, config: config)
             }) {
@@ -2814,6 +2858,7 @@ extension HostEngine {
             guard let enc = factory(codec) else { continue }
             enc.setColorMode(colorMode)
             enc.setTargetFrameRate(targetHz)
+            enc.setLatencyPriority(policyPreferSmoothness)
             if enc.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
                 self?.videoEncoderDelivered(slotIndex: 0, generation: generation, data: data, sync: sync, config: config)
             }) {
