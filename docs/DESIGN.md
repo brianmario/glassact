@@ -2949,6 +2949,16 @@ All connections:
   to `1,199 B` → `1,232 B` UDP on direct IPv4/LAN or `1,167 B` → `1,200 B` UDP on
   Tailscale `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, verifying both the pinned Host SPKI fingerprint and full session
   UDP payload PMTU without triggering any Host prompt or App Sandbox temporary exception).
+- **Replies come from the address the packet was sent to.** The Host listens on
+  every address with one socket, and the Viewer's connected socket drops anything
+  that comes from an address it didn't dial. Left to itself, the system answers from
+  the address of its preferred route, so a Host on Ethernet and Wi-Fi in one subnet
+  was silent on one of them. `UDPSocket.listen` therefore asks for each packet's
+  local address (`IPV6_RECVPKTINFO`), a connection keeps it beside `peerAddress`
+  (updated only by authenticated packets, so it follows a migrating Viewer), and
+  `send` names it as the source: `IP_PKTINFO` for IPv4 peers, which ignore the IPv6
+  option, and `IPV6_PKTINFO` for the rest. The interface is left to the system's
+  routing. If the system refuses the source, the packet goes out as before.
 - **`IP_BOUND_IF` / `IPV6_BOUND_IF` physical NIC pinning & preflight dial race
   (`HostDialPlan`):** direct-LAN probes and sockets bind to the matching physical
   NIC index so local LAN checks bypass `utun*` VPN / Tailscale subnet-router

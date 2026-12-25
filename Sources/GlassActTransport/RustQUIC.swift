@@ -659,11 +659,27 @@ struct UDPAddress: Sendable {
     }
 }
 
+/// The listener's own address a datagram was sent to (IPv4 as `::ffff:a.b.c.d`). Replies must
+/// come from it: a client's connected socket drops anything from another address, and a Mac
+/// on Ethernet and Wi-Fi in one subnet otherwise answers both from one of them (§6).
+struct UDPLocalAddress: Sendable {
+    /// `nil` leaves the choice of source to the system.
+    var address: in6_addr?
+
+    static let unspecified = UDPLocalAddress(address: nil)
+}
+
 /// Non-blocking POSIX UDP socket driven by a `DispatchSourceRead` on `queue`, with one
 /// pre-allocated receive buffer (zero per-packet heap allocation).
 final class UDPSocket: @unchecked Sendable {
     private static let rxBufferSize = 4096
     private static let maxPacketsPerDrain = 64
+    // `<netinet6/in6.h>` hides the RFC 3542 values behind `__APPLE_USE_RFC_3542`, and
+    // Swift can't import the `CMSG_*` macros: a `cmsghdr` is 12 bytes, padded to 4.
+    private static let ipv6RecvPktInfo: Int32 = 61
+    private static let ipv6PktInfo: Int32 = 46
+    private static let controlHeaderSize = MemoryLayout<cmsghdr>.size
+    private static let controlBufferSize = 128
 
     let boundPort: UInt16
     private(set) var activeBoundInterfaceIndex: UInt32
@@ -672,6 +688,8 @@ final class UDPSocket: @unchecked Sendable {
     private let allowUnboundFallback: Bool
     private let queue: DispatchQueue
     private let rxBuf: UnsafeMutablePointer<UInt8>
+    private let rxControl: UnsafeMutableRawPointer
+    private let txControl: UnsafeMutableRawPointer
     private var readSource: (any DispatchSourceRead)?
     private var started = false
     private var closed = false
@@ -679,8 +697,9 @@ final class UDPSocket: @unchecked Sendable {
 
     /// Connected client sockets receive packets without per-packet sockaddr copies.
     var onClientPacket: ((UnsafeMutablePointer<UInt8>, Int, UInt64) -> Void)?
-    /// Unconnected listener sockets pass the source sockaddr by pointer (valid for the call).
-    var onServerPacket: ((UnsafeMutablePointer<UInt8>, Int, UnsafePointer<sockaddr_storage>, socklen_t, UInt64) -> Void)?
+    /// Unconnected listener sockets pass the source sockaddr by pointer (valid for the call),
+    /// and the local address the packet was sent to.
+    var onServerPacket: ((UnsafeMutablePointer<UInt8>, Int, UnsafePointer<sockaddr_storage>, socklen_t, UDPLocalAddress, UInt64) -> Void)?
     /// Fires once at the end of a `drainReadable()` batch when at least one packet was read.
     var onDrainComplete: ((UInt64) -> Void)?
 
@@ -701,6 +720,8 @@ final class UDPSocket: @unchecked Sendable {
         self.allowUnboundFallback = allowUnboundFallback
         self.queue = queue
         self.rxBuf = .allocate(capacity: Self.rxBufferSize)
+        self.rxControl = .allocate(byteCount: Self.controlBufferSize, alignment: 8)
+        self.txControl = .allocate(byteCount: Self.controlBufferSize, alignment: 8)
     }
 
     deinit {
@@ -712,6 +733,8 @@ final class UDPSocket: @unchecked Sendable {
             }
         }
         rxBuf.deallocate()
+        rxControl.deallocate()
+        txControl.deallocate()
     }
 
     private static func configureCommon(_ fd: Int32) {
@@ -729,7 +752,8 @@ final class UDPSocket: @unchecked Sendable {
         }
     }
 
-    /// Dual-stack (`[::]` with `IPV6_V6ONLY = 0`) UDP listener accepting both IPv4 and IPv6.
+    /// Dual-stack (`[::]` with `IPV6_V6ONLY = 0`) UDP listener accepting both IPv4 and IPv6,
+    /// and reporting the local address of each packet so replies can come from it.
     static func listen(port: UInt16, queue: DispatchQueue) throws -> UDPSocket {
         let fd = Darwin.socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else {
@@ -739,6 +763,7 @@ final class UDPSocket: @unchecked Sendable {
         _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size))
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, IPPROTO_IPV6, ipv6RecvPktInfo, &one, socklen_t(MemoryLayout<Int32>.size))
         configureCommon(fd)
 
         var addr = sockaddr_in6()
@@ -903,7 +928,11 @@ final class UDPSocket: @unchecked Sendable {
         return rc == 0
     }
 
-    func send(_ bytes: UnsafePointer<UInt8>, count: Int, toAddress destination: inout UDPAddress) {
+    /// Sends from `source` on a listener socket; a connected socket ignores it.
+    func send(
+        _ bytes: UnsafePointer<UInt8>, count: Int,
+        toAddress destination: inout UDPAddress, from source: UDPLocalAddress = .unspecified
+    ) {
         guard !closed, count > 0 else { return }
         if connected {
             let sent = Darwin.send(fd, bytes, count, 0)
@@ -916,6 +945,13 @@ final class UDPSocket: @unchecked Sendable {
                 }
             }
         } else {
+            if let address = source.address {
+                if sendMessage(bytes, count: count, to: &destination, from: address) >= 0 { return }
+                // A full buffer drops the packet, as `sendto` would. Any other failure means the
+                // system refused the source (an address since removed): let it pick one.
+                let err = errno
+                if err == EAGAIN || err == ENOBUFS { return }
+            }
             let len = destination.length
             _ = withUnsafePointer(to: &destination.storage) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
@@ -923,6 +959,79 @@ final class UDPSocket: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// `sendto` with the source address set. The interface stays 0, so the system still routes
+    /// the packet; naming one can force a reply out of a path the peer isn't on.
+    private func sendMessage(
+        _ bytes: UnsafePointer<UInt8>, count: Int, to destination: inout UDPAddress, from source: in6_addr
+    ) -> Int {
+        let payload = txControl + Self.controlHeaderSize
+        let v4 = withUnsafeBytes(of: source) { raw -> in_addr? in
+            let mapped = raw.loadUnaligned(as: UInt64.self) == 0
+                && raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self) == UInt32(bigEndian: 0xFFFF)
+            return mapped ? raw.loadUnaligned(fromByteOffset: 12, as: in_addr.self) : nil
+        }
+        let level: Int32, type: Int32, size: Int
+        // An IPv4 peer needs the IPv4 option, even on this IPv6 socket: with the IPv6 one the
+        // send succeeds but the source is ignored.
+        if let v4 {
+            (level, type, size) = (IPPROTO_IP, IP_PKTINFO, MemoryLayout<in_pktinfo>.size)
+            payload.storeBytes(
+                of: in_pktinfo(ipi_ifindex: 0, ipi_spec_dst: v4, ipi_addr: in_addr()), as: in_pktinfo.self)
+        } else {
+            (level, type, size) = (IPPROTO_IPV6, Self.ipv6PktInfo, MemoryLayout<in6_pktinfo>.size)
+            payload.storeBytes(of: in6_pktinfo(ipi6_addr: source, ipi6_ifindex: 0), as: in6_pktinfo.self)
+        }
+        let controlLength = socklen_t(Self.controlHeaderSize + size)
+        txControl.storeBytes(
+            of: cmsghdr(cmsg_len: controlLength, cmsg_level: level, cmsg_type: type), as: cmsghdr.self)
+
+        var vector = iovec(iov_base: UnsafeMutableRawPointer(mutating: bytes), iov_len: count)
+        let length = destination.length
+        return withUnsafeMutablePointer(to: &destination.storage) { name in
+            withUnsafeMutablePointer(to: &vector) { iov in
+                var message = msghdr(
+                    msg_name: name, msg_namelen: length, msg_iov: iov, msg_iovlen: 1,
+                    msg_control: txControl, msg_controllen: controlLength, msg_flags: 0)
+                return Darwin.sendmsg(fd, &message, 0)
+            }
+        }
+    }
+
+    /// `recvfrom` that also returns the local address the packet was sent to.
+    private func receiveMessage(
+        from: inout sockaddr_storage, length: inout socklen_t, local: inout UDPLocalAddress
+    ) -> Int {
+        var vector = iovec(iov_base: rxBuf, iov_len: Self.rxBufferSize)
+        var controlLength = 0
+        let received = withUnsafeMutablePointer(to: &from) { name in
+            withUnsafeMutablePointer(to: &vector) { iov in
+                var message = msghdr(
+                    msg_name: name, msg_namelen: length, msg_iov: iov, msg_iovlen: 1,
+                    msg_control: rxControl, msg_controllen: socklen_t(Self.controlBufferSize), msg_flags: 0)
+                let n = Darwin.recvmsg(fd, &message, 0)
+                length = message.msg_namelen
+                controlLength = Int(message.msg_controllen)
+                return n
+            }
+        }
+        local = .unspecified
+        guard received > 0 else { return received }
+        var offset = 0
+        while offset + Self.controlHeaderSize <= controlLength {
+            let header = rxControl.load(fromByteOffset: offset, as: cmsghdr.self)
+            let size = Int(header.cmsg_len)
+            guard size >= Self.controlHeaderSize, offset + size <= controlLength else { break }
+            if header.cmsg_level == IPPROTO_IPV6, header.cmsg_type == Self.ipv6PktInfo,
+               size >= Self.controlHeaderSize + MemoryLayout<in6_pktinfo>.size {
+                local.address = rxControl.load(
+                    fromByteOffset: offset + Self.controlHeaderSize, as: in6_pktinfo.self).ipi6_addr
+                break
+            }
+            offset += (size + 3) & ~3
+        }
+        return received
     }
 
     private func drainReadable() {
@@ -945,13 +1054,10 @@ final class UDPSocket: @unchecked Sendable {
             }
         } else {
             var from = sockaddr_storage()
+            var local = UDPLocalAddress.unspecified
             for _ in 0..<Self.maxPacketsPerDrain {
                 var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
-                let n = withUnsafeMutablePointer(to: &from) { ptr in
-                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        Darwin.recvfrom(fd, rxBuf, Self.rxBufferSize, 0, sa, &fromLen)
-                    }
-                }
+                let n = receiveMessage(from: &from, length: &fromLen, local: &local)
                 if n <= 0 {
                     if n < 0 && errno == EINTR { continue }
                     break
@@ -959,7 +1065,7 @@ final class UDPSocket: @unchecked Sendable {
                 readAny = true
                 let packetNowUS = MonotonicClock.nowUS
                 withUnsafePointer(to: &from) { ptr in
-                    onServerPacket?(rxBuf, n, ptr, fromLen, packetNowUS)
+                    onServerPacket?(rxBuf, n, ptr, fromLen, local, packetNowUS)
                 }
                 if closed { return }
             }
@@ -999,6 +1105,9 @@ final class RustQUICConnection: @unchecked Sendable {
     /// short-header demux on `QUICServer`.
     let localCID64: UInt64
     var peerAddress: UDPAddress
+    /// Server side: the address the peer reaches this Host on, and so the source of every reply.
+    /// Set before the first packet is processed, then alongside `peerAddress`.
+    var localAddress = UDPLocalAddress.unspecified
 
     private var raw: OpaquePointer?
     private let txBuf: UnsafeMutablePointer<UInt8>
@@ -1419,13 +1528,13 @@ final class RustQUICConnection: @unchecked Sendable {
         return accepted
     }
 
-    /// Server-side packet ingest: updates `peerAddress` strictly AFTER `gq_recv` authenticates
+    /// Server-side packet ingest: updates `peerAddress` and `localAddress` strictly AFTER `gq_recv` authenticates
     /// the packet (preventing off-path address hijacking) and BEFORE `stepAfterInput` /
     /// `finishReceiveBatch` transmits any reply, resetting RTT estimators if the peer's IP migrated.
     @discardableResult
     func receiveServerPacket(
         _ bytes: UnsafeMutablePointer<UInt8>, count: Int,
-        from: UnsafePointer<sockaddr_storage>, fromLen: socklen_t,
+        from: UnsafePointer<sockaddr_storage>, fromLen: socklen_t, local: UDPLocalAddress,
         nowUS: UInt64
     ) -> Bool {
         guard let raw else { return false }
@@ -1437,6 +1546,7 @@ final class RustQUICConnection: @unchecked Sendable {
             if peerAddress.updateIfDifferent(from: from, length: fromLen), ipChanged {
                 gq_note_path_migration(raw)
             }
+            localAddress = local
             if !notifiedEstablished || !notifiedConfirmed || gq_is_closed(raw) {
                 batchDirty = false
                 stepAfterInput(nowUS: nowUS)
@@ -1459,7 +1569,7 @@ final class RustQUICConnection: @unchecked Sendable {
             while true {
                 let n = gq_poll_transmit(raw, nowUS, txBuf, Self.txBufferSize)
                 if n == 0 { break }
-                sock.send(txBuf, count: n, toAddress: &peerAddress)
+                sock.send(txBuf, count: n, toAddress: &peerAddress, from: localAddress)
             }
         }
         updateTimer(nowUS: nowUS)

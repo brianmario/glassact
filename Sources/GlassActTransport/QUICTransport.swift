@@ -1563,16 +1563,16 @@ public final class QUICServer: @unchecked Sendable {
                 boundControlPort.store(Int(ctl.boundPort), ordering: .relaxed)
                 boundDatagramPort.store(Int(dg.boundPort), ordering: .relaxed)
 
-                ctl.onServerPacket = { [weak self] ptr, count, from, fromLen, nowUS in
-                    self?.handlePacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS, isDatagramPort: false)
+                ctl.onServerPacket = { [weak self] ptr, count, from, fromLen, local, nowUS in
+                    self?.handlePacket(ptr, count: count, from: from, fromLen: fromLen, local: local, nowUS: nowUS, isDatagramPort: false)
                 }
                 ctl.onDrainComplete = { [weak self] nowUS in
                     guard let self, let conn = self.pendingControlBatch else { return }
                     self.pendingControlBatch = nil
                     conn.finishReceiveBatch(nowUS: nowUS)
                 }
-                dg.onServerPacket = { [weak self] ptr, count, from, fromLen, nowUS in
-                    self?.handlePacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS, isDatagramPort: true)
+                dg.onServerPacket = { [weak self] ptr, count, from, fromLen, local, nowUS in
+                    self?.handlePacket(ptr, count: count, from: from, fromLen: fromLen, local: local, nowUS: nowUS, isDatagramPort: true)
                 }
                 dg.onDrainComplete = { [weak self] nowUS in
                     guard let self, let conn = self.pendingDatagramBatch else { return }
@@ -1639,7 +1639,7 @@ public final class QUICServer: @unchecked Sendable {
 
     private func handlePacket(
         _ ptr: UnsafeMutablePointer<UInt8>, count: Int,
-        from: UnsafePointer<sockaddr_storage>, fromLen: socklen_t,
+        from: UnsafePointer<sockaddr_storage>, fromLen: socklen_t, local: UDPLocalAddress,
         nowUS: UInt64, isDatagramPort: Bool
     ) {
         guard !failed else { return }
@@ -1656,7 +1656,7 @@ public final class QUICServer: @unchecked Sendable {
                         prev.finishReceiveBatch(nowUS: nowUS)
                     }
                     pendingControlBatch = fast
-                    _ = fast.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS)
+                    _ = fast.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, local: local, nowUS: nowUS)
                     return
                 }
             } else if let fast = fastDatagramConn, cid64 == fastDatagramCID {
@@ -1665,7 +1665,7 @@ public final class QUICServer: @unchecked Sendable {
                     prev.finishReceiveBatch(nowUS: nowUS)
                 }
                 pendingDatagramBatch = fast
-                _ = fast.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS)
+                _ = fast.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, local: local, nowUS: nowUS)
                 return
             }
         }
@@ -1679,13 +1679,13 @@ public final class QUICServer: @unchecked Sendable {
                     prev.finishReceiveBatch(nowUS: nowUS)
                 }
                 pendingDatagramBatch = entry.conn
-                _ = entry.conn.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS)
+                _ = entry.conn.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, local: local, nowUS: nowUS)
                 return
             }
             guard isInitial, count >= 1200, dcid.count >= 8 else { return }
             acceptNewDatagramConnection(
                 initialPacket: ptr, count: count, clientDCID: dcid,
-                from: UDPAddress(storage: from.pointee, length: fromLen), nowUS: nowUS
+                from: UDPAddress(storage: from.pointee, length: fromLen), local: local, nowUS: nowUS
             )
         } else {
             if let entry = controlConnsByCID[dcid] {
@@ -1694,20 +1694,20 @@ public final class QUICServer: @unchecked Sendable {
                     prev.finishReceiveBatch(nowUS: nowUS)
                 }
                 pendingControlBatch = entry.conn
-                _ = entry.conn.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, nowUS: nowUS)
+                _ = entry.conn.receiveServerPacket(ptr, count: count, from: from, fromLen: fromLen, local: local, nowUS: nowUS)
                 return
             }
             guard isInitial, count >= 1200, dcid.count >= 8 else { return }
             acceptNewControlConnection(
                 initialPacket: ptr, count: count, clientDCID: dcid,
-                from: UDPAddress(storage: from.pointee, length: fromLen), nowUS: nowUS
+                from: UDPAddress(storage: from.pointee, length: fromLen), local: local, nowUS: nowUS
             )
         }
     }
 
     private func acceptNewControlConnection(
         initialPacket: UnsafeMutablePointer<UInt8>, count: Int,
-        clientDCID: Data, from: UDPAddress, nowUS: UInt64
+        clientDCID: Data, from: UDPAddress, local: UDPLocalAddress, nowUS: UInt64
     ) {
         guard classifying.count < Self.maxClassifying, let socket = controlSocket else { return }
         let acceptsSignIn = signIn != nil
@@ -1730,6 +1730,7 @@ public final class QUICServer: @unchecked Sendable {
             }
         ) else { return }
 
+        conn.localAddress = local
         let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID])
         let id = ObjectIdentifier(conn)
         for cid in entry.cids { controlConnsByCID[cid] = entry }
@@ -1779,7 +1780,7 @@ public final class QUICServer: @unchecked Sendable {
 
     private func acceptNewDatagramConnection(
         initialPacket: UnsafeMutablePointer<UInt8>, count: Int,
-        clientDCID: Data, from: UDPAddress, nowUS: UInt64
+        clientDCID: Data, from: UDPAddress, local: UDPLocalAddress, nowUS: UInt64
     ) {
         guard classifying.count < Self.maxClassifying, let socket = datagramSocket else { return }
         let authorize = self.authorize
@@ -1795,6 +1796,7 @@ public final class QUICServer: @unchecked Sendable {
             }
         ) else { return }
 
+        conn.localAddress = local
         let entry = ConnEntry(conn: conn, cids: [conn.localCID, clientDCID])
         let id = ObjectIdentifier(conn)
         for cid in entry.cids { datagramConnsByCID[cid] = entry }
