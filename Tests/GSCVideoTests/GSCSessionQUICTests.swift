@@ -21,7 +21,7 @@ import Testing
 /// - Exercises both native zero-copy 3-buffer `BGRA8` `IOSurface` Metal presentation (`true`) and
 ///   CPU fallback decoding (`false`) over real QUIC, persistent in-stream `q = 1` bit-exact settle
 ///   (`INV-8`, `0 B/s` `INV-10` at idle), and explicit dissolve canvas repaint.
-@Suite(.serialized, .tags(.quic), .notInFastLane,
+@Suite(.serialized, .usesSharedSessionPool, .tags(.quic), .notInFastLane,
        .enabled(if: HostVideoEncoders.gsc4Available && HostVideoEncoders.glassActAvailable,
                 "needs an Apple-silicon Metal 3.1 GPU"))
 struct GSCSessionQUICTests {

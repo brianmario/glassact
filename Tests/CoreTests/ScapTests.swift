@@ -44,34 +44,42 @@ import GlassActTestSupport
     /// Compressing holds a batch of frames, not the capture: memory doesn't grow with the frames
     /// read (reads that were autoreleased and never drained once held a whole 5K capture, 86 GB,
     /// until the Host was killed for memory).
-    @Test func compressingDoesNotHoldTheFramesItRead() throws {
-        let width = 2048, height = 2048, count = 64  // 1 GiB of frames
-        let (raw, out) = (tempURL("mem"), tempURL("memout"))
-        defer { [raw, out].forEach { try? FileManager.default.removeItem(at: $0) } }
-        let writer = try ScapRawWriter(url: raw, width: width, height: height)
-        // (frames that compress well, so the test stays quick: what's measured is the reads)
-        var rng = SplitMix64(seed: 81)
-        var frame = [UInt8](repeating: 0x40, count: width * height * 4)
-        for i in stride(from: 0, to: frame.count, by: 4096) { frame[i] = UInt8(truncatingIfNeeded: rng.next()) }
-        for i in 0..<count {
-            frame[i] &+= 1
-            try frame.withUnsafeBytes { try writer.appendFrame(timestampUS: UInt64(i), dirtyRects: [], frame: $0, bytesPerRow: width * 4) }
-        }
-        func footprint() -> Int {
-            var info = task_vm_info_data_t()
-            var n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
-            let kr = withUnsafeMutablePointer(to: &info) {
-                $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) }
+    ///
+    /// In a process of its own: a footprint is the whole process's, and beside other suites it
+    /// grew by whatever they allocated meanwhile.
+    @Test func compressingDoesNotHoldTheFramesItRead() async {
+        await #expect(processExitsWith: .success) {
+            let width = 2048, height = 2048, count = 64  // 1 GiB of frames
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("glassact-scap-mem-\(UInt64.random(in: 0...UInt64.max))")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let raw = dir.appendingPathComponent("mem.scap"), out = dir.appendingPathComponent("memout.scap")
+            let writer = try ScapRawWriter(url: raw, width: width, height: height)
+            // (frames that compress well, so the test stays quick: what's measured is the reads)
+            var rng = SplitMix64(seed: 81)
+            var frame = [UInt8](repeating: 0x40, count: width * height * 4)
+            for i in stride(from: 0, to: frame.count, by: 4096) { frame[i] = UInt8(truncatingIfNeeded: rng.next()) }
+            for i in 0..<count {
+                frame[i] &+= 1
+                try frame.withUnsafeBytes { try writer.appendFrame(timestampUS: UInt64(i), dirtyRects: [], frame: $0, bytesPerRow: width * 4) }
             }
-            return kr == KERN_SUCCESS ? Int(info.phys_footprint) : 0
+            func footprint() -> Int {
+                var info = task_vm_info_data_t()
+                var n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+                let kr = withUnsafeMutablePointer(to: &info) {
+                    $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) }
+                }
+                return kr == KERN_SUCCESS ? Int(info.phys_footprint) : 0
+            }
+            let before = footprint()
+            #expect(before > 0)
+            #expect(try ScapRaw.compress(raw: raw, to: out, threads: 2) == count)
+            let grew = footprint() - before
+            // (about 35 MB here; holding the frames read is at least their 1 GiB. The bar sits well
+            // between the two, with room for the freed memory AddressSanitizer keeps)
+            #expect(grew < 576 << 20, "footprint grew \(grew >> 20) MB compressing \((count * width * height * 4) >> 20) MB")
         }
-        let before = footprint()
-        #expect(try ScapRaw.compress(raw: raw, to: out, threads: 2) == count)
-        let grew = footprint() - before
-        // (the footprint is the whole test process's, and other suites run beside this one: on a
-        // busy CI runner it grew 65 MB, and 182 MB, with the fix. Holding the frames read is at
-        // least their 1 GiB, so the bar sits well between the two)
-        #expect(grew < 576 << 20, "footprint grew \(grew >> 20) MB compressing \((count * width * height * 4) >> 20) MB")
     }
 
     /// `finish` leaves only the whole trace; a capture without a whole frame leaves nothing; both
