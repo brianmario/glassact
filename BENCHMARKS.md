@@ -489,6 +489,40 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### A `GSC4` frame waiting for the rANS queue could be overwritten by a later one (2026-12-24)
+
+Up to three frames can be in the `GSC4` encoder, but there are two rANS token slots, and nothing
+held a slot between a frame's GPU stage and its rANS stage. If frame N's rANS stage started late
+enough for frame N+2 to reach the same slot, N+2's bytes went out twice and N's never did. The
+decoder's reference pictures and probability tables then no longer match the encoder's, and frames
+fail to decode until the next key frame. Every encoder in the Host shares one rANS queue, which
+also frees retired encoders, so a late start needs only a queue that's busy as a burst begins.
+A slot is now reserved until its frame's rANS stage is over.
+
+`lateRansStageNeverLosesAFrameToALaterOne` holds the queue with a second encoder while three
+frames are submitted: before, one frame was sent twice and none of the three decoded; after, all
+three do.
+
+No measurable cost. Apple M4 Pro, macOS 27.3, load average 1.4 to 1.8, 5K movie
+(`glassact-bench pace --trace glassact-1793736335.scap --codec gsc4 --frames 180 --pending 3
+--timing`), four runs each, order swapped between pairs:
+
+| | Before | After |
+|---|---|---|
+| Frames a second | 36.7, 36.7, 37.0, 36.3 | 36.7, 36.7, 36.0, 37.0 |
+| Encode latency p50 (ms) | 59.7, 68.2, 67.7, 68.0 | 67.5, 67.3, 68.5, 67.7 |
+| Encode latency p95 (ms) | 134.1, 103.0, 102.3, 106.0 | 92.8, 103.1, 102.4, 101.0 |
+| KB a frame | 104.9, 99.8, 99.0, 100.1 | 100.1, 100.1, 101.0, 98.9 |
+| Effort tier at the end | 1, 0, 0, 0 | 0, 0, 0, 0 |
+
+A run that steps up to tier 1 has the lower p50, the higher p95 and the larger frames; two earlier
+runs with the fix, at a load of about 4, did so too.
+
+**Not tied to a live failure yet.** It was found while looking for the cause of `GSC4` decode
+failures seen live from one Host. The race needs three frames in the encoder, which only effort
+tier 0 allows, so a base-`Apple7` Host never has it. Whether it caused those failures is not known.
+
+
 ### Congestion window collapse when the round trip outgrows its minimum (2026-12-24)
 
 `DeliveryRate` (`rust/quic`) sized its window as 2 × bandwidth × the smallest round trip the path

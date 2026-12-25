@@ -894,6 +894,59 @@ struct GSCMetalEncoderAndLoopTests {
         }
     }
 
+    /// Three frames can be in the encoder but only two token slots exist: a frame whose rANS stage
+    /// starts late must still be written before a later frame takes its slot. Otherwise the later
+    /// frame goes out twice, the first never does, and the Viewer can't parse what follows.
+    @Test func lateRansStageNeverLosesAFrameToALaterOne() throws {
+        let width = 256, height = 192, frameCount = 3
+        // Every encoder shares one rANS queue: another one's frame holds it while three arrive.
+        let blockerBox = EngineCallbackBox()
+        let blocker = GSCRegionEncoder(callbackQueue: blockerBox.queue)
+        let blocking = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        blocker.onWritten = { _ in
+            blocking.signal()
+            _ = release.wait(timeout: .now() + 0.5)
+        }
+        let box = EngineCallbackBox()
+        let enc = GSCRegionEncoder(callbackQueue: box.queue)
+        enc.fixedQ = 20
+        try #require(box.queue.sync {
+            enc.start(width: width, height: height) { data, sync, config in
+                box.frames.append((data, sync, config))
+                box.delivered.signal()
+            }
+        })
+        try #require(blockerBox.queue.sync { blocker.start(width: 128, height: 128) { _, _, _ in } })
+        blockerBox.queue.sync {
+            Self.syntheticFrame(0, width: 128, height: 128).withUnsafeBytes {
+                blocker.encode(bgra: $0, forceSync: true, timeUS: 0)
+            }
+        }
+        #expect(blocking.wait(timeout: .now() + 15) == .success)
+        for i in 0..<frameCount {
+            let pic = Self.syntheticFrame(i, width: width, height: height)
+            box.queue.sync {
+                pic.withUnsafeBytes { enc.encode(bgra: $0, forceSync: false, timeUS: UInt64(i) * 16_667) }
+            }
+        }
+        // (The blocker lets go by itself, after all three had time to reach the slots.)
+        for _ in 0..<frameCount { #expect(box.delivered.wait(timeout: .now() + 15) == .success) }
+        box.queue.sync { enc.stop() }
+        blockerBox.queue.sync { blocker.stop() }
+
+        let frames = box.queue.sync { box.frames }
+        try #require(frames.count == frameCount)
+        #expect(frames.map(\.sync) == [true, false, false])
+        #expect(Set(frames.map(\.data)).count == frameCount, "a frame was sent twice")
+        let dec = GSCRegionDecoder(backend: .cpu)
+        let config = GSCRegionEncoder.makeConfig(enablePatchCache: true)
+        try #require(dec.start(codec: VideoCodec.gsc4, config: config, width: width, height: height))
+        defer { dec.stop() }
+        for (i, frame) in frames.enumerated() {
+            #expect(dec.decode(frame.data, sync: frame.sync) { _, _ in }, "frame \(i) didn't decode")
+        }
+    }
+
     @Test func incrementalChangedRingMatchesFullCopyAndMetalMatchesCPUBitExact() throws {
         let width = 256, height = 192 // 4×3 = 12 64×64 superblocks
         let sbCols = 4, sbCount = 12

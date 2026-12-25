@@ -1233,7 +1233,9 @@ first negotiated codec whose encoder starts; START carries its id.
   `ggsc_metal_encoder_encode_ext`) with a lazy `4 KiB` internal `bgra_in`
   placeholder (`112 B/px` working set, saving `59 MB` at 5K) and 2-slot `RansSlot`
   pipelining that overlaps frame $N$'s CPU `StripWorkerPool` rANS serialization
-  with frame $N+1$'s GPU compute command buffers (plus dynamic `pal_pool_cap`
+  with frame $N+1$'s GPU compute command buffers (a slot is reserved from before
+  its frame is prepared until that frame's rANS stage is over, so frame $N+2$
+  waits rather than overwrite a frame still queued; plus dynamic `pal_pool_cap`
   sizing and wrap-safe `bump_alloc_*` pool guards), and pools its `GGSCMetalEncoder`
   (`MetalEncoderSession::reset`, `< 10 µs`, zero allocations per `INV-7`) plus its
   3-slot page-aligned input ring across region dissolves and Rung 1 restarts at
