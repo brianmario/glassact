@@ -2605,6 +2605,11 @@ the bitmap ACK. That covers records that were:
   alongside `videoDecodeFailures` so normal post-reset / post-stall resync
   skips remain distinguishable from genuine codec errors); a Host that saw the
   loss dissolves the region anyway.
+- **Every genuine failure is logged with its reason** (`ViewerEngine.onVideoLog`,
+  a `video_failure` line in the Viewer's log, at most ten a second): what the
+  decoder said, the frame's size and codec header, and how far it was from its
+  key frame. Frames skipped while resynchronizing aren't; a stream reset is
+  (`video_stream_reset`). Only `GSC4` gives a reason so far.
 - **Last resort:** a region still undecodable 2 s after its first failed
   frame fails the session, and the app reconnects. That leaves room for the
   first answer (a round trip plus a sync frame, which on a thin link can

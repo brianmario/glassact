@@ -108,6 +108,26 @@ pub struct GGSCDecoder {
     expected_w: usize,
     expected_h: usize,
     backend: DecoderBackend,
+    /// Why the last decode failed (`None` after a success), for `ggsc_copy_decoder_last_error`.
+    /// Only the failure path allocates (`INV-7`).
+    last_error: Option<String>,
+}
+
+impl GGSCDecoder {
+    /// Runs one decode with panics caught, keeping the reason of a failure for the caller to read.
+    fn decode_noting_error<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Option<T> {
+        self.last_error = None;
+        let err = match catch_unwind(AssertUnwindSafe(|| body(self))) {
+            Ok(Ok(out)) => return Some(out),
+            Ok(Err(err)) => err,
+            Err(_) => "decoder panicked".to_string(),
+        };
+        self.last_error = Some(err);
+        None
+    }
 }
 
 /// Opaque persistent zero-copy `MTLBuffer` wrapping an external page-aligned `IOSurface` (`Stage 5C`).
@@ -963,6 +983,7 @@ pub unsafe extern "C" fn ggsc_decoder_new_ex(
                 expected_w: ew,
                 expected_h: eh,
                 backend: DecoderBackend::Metal(Box::new(metal_dec)),
+                last_error: None,
             });
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -982,6 +1003,7 @@ pub unsafe extern "C" fn ggsc_decoder_new_ex(
                     Vec::new()
                 },
             },
+            last_error: None,
         })
     }));
     match res {
@@ -1018,6 +1040,31 @@ pub unsafe extern "C" fn ggsc_decoder_reset(dec: *mut GGSCDecoder) {
         DecoderBackend::Metal(m) => m.reset(),
         DecoderBackend::Cpu { session, .. } => session.reset(),
     }));
+}
+
+/// Copies why the most recent decode on `dec` failed into `dst` (UTF-8, NUL-terminated when
+/// `dst_cap > 0`). Returns the full UTF-8 byte length (excluding NUL), or `0` if it succeeded.
+/// `ggsc_decoder_reset` keeps it.
+///
+/// # Safety
+/// `dec` must be null or valid with no decode running on it; `dst` must be writable for `dst_cap`
+/// bytes when non-null and `dst_cap > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_copy_decoder_last_error(
+    dec: *const GGSCDecoder,
+    dst: *mut c_char,
+    dst_cap: usize,
+) -> usize {
+    if dec.is_null() {
+        return 0;
+    }
+    // SAFETY: caller guarantees `dec` is valid for shared access.
+    let decoder = unsafe { &*dec };
+    match &decoder.last_error {
+        // SAFETY: forwards caller's `(dst, dst_cap)` contract.
+        Some(err) => unsafe { copy_cstr_truncating(err, dst, dst_cap) },
+        None => 0,
+    }
 }
 
 /// Returns `1` if `dec` is backed by `MetalDecoderSession`, `0` if backed by CPU `DecoderSession`.
@@ -1068,13 +1115,13 @@ pub unsafe extern "C" fn ggsc_decoder_decode_bgra(
     let input = unsafe { slice::from_raw_parts(data, data_len) };
     let row_bytes = decoder.expected_w * 4;
 
-    let res = catch_unwind(AssertUnwindSafe(
-        || -> Option<(*const u8, usize, GGSCDecodeInfo)> {
+    let res = decoder.decode_noting_error(
+        |decoder| -> Result<(*const u8, usize, GGSCDecodeInfo), String> {
             match &mut decoder.backend {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 DecoderBackend::Metal(m) => {
-                    let (slice, is_key, timing) = m.decode_frame_bgra_with_info(input).ok()?;
-                    Some((
+                    let (slice, is_key, timing) = m.decode_frame_bgra_with_info(input)?;
+                    Ok((
                         slice.as_ptr(),
                         slice.len(),
                         GGSCDecodeInfo {
@@ -1089,16 +1136,16 @@ pub unsafe extern "C" fn ggsc_decoder_decode_bgra(
                     ))
                 }
                 DecoderBackend::Cpu { session, bgra } => {
-                    let needed = row_bytes.checked_mul(decoder.expected_h)?;
+                    let needed = row_bytes
+                        .checked_mul(decoder.expected_h)
+                        .ok_or("bgra buffer size overflow")?;
                     if bgra.len() < needed {
                         bgra.resize(needed, 0);
                     }
                     let t0 = Instant::now();
-                    let is_key = session
-                        .decode_frame_bgra_strided(input, bgra, row_bytes)
-                        .ok()?;
+                    let is_key = session.decode_frame_bgra_strided(input, bgra, row_bytes)?;
                     let dt = t0.elapsed().as_secs_f64();
-                    Some((
+                    Ok((
                         bgra.as_ptr(),
                         bgra.len(),
                         GGSCDecodeInfo {
@@ -1114,9 +1161,9 @@ pub unsafe extern "C" fn ggsc_decoder_decode_bgra(
                 }
             }
         },
-    ));
+    );
 
-    let Ok(Some((ptr_out, len_out, info))) = res else {
+    let Some((ptr_out, len_out, info)) = res else {
         return 0;
     };
     // SAFETY: caller guarantees writable output pointers.
@@ -1155,14 +1202,13 @@ pub unsafe extern "C" fn ggsc_decoder_decode_into_bgra(
     let input = unsafe { slice::from_raw_parts(data, data_len) };
     let output = unsafe { slice::from_raw_parts_mut(dst, dst_len) };
 
-    let res = catch_unwind(AssertUnwindSafe(|| -> Option<GGSCDecodeInfo> {
+    let res = decoder.decode_noting_error(|decoder| -> Result<GGSCDecodeInfo, String> {
         match &mut decoder.backend {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             DecoderBackend::Metal(m) => {
-                let (is_key, timing) = m
-                    .decode_frame_into_bgra_strided(input, output, dst_row_bytes)
-                    .ok()?;
-                Some(GGSCDecodeInfo {
+                let (is_key, timing) =
+                    m.decode_frame_into_bgra_strided(input, output, dst_row_bytes)?;
+                Ok(GGSCDecodeInfo {
                     is_key: u8::from(is_key),
                     used_metal: 1,
                     _pad: 0,
@@ -1174,11 +1220,9 @@ pub unsafe extern "C" fn ggsc_decoder_decode_into_bgra(
             }
             DecoderBackend::Cpu { session, .. } => {
                 let t0 = Instant::now();
-                let is_key = session
-                    .decode_frame_bgra_strided(input, output, dst_row_bytes)
-                    .ok()?;
+                let is_key = session.decode_frame_bgra_strided(input, output, dst_row_bytes)?;
                 let dt = t0.elapsed().as_secs_f64();
-                Some(GGSCDecodeInfo {
+                Ok(GGSCDecodeInfo {
                     is_key: u8::from(is_key),
                     used_metal: 0,
                     _pad: 0,
@@ -1189,9 +1233,9 @@ pub unsafe extern "C" fn ggsc_decoder_decode_into_bgra(
                 })
             }
         }
-    }));
+    });
 
-    let Ok(Some(info)) = res else {
+    let Some(info) = res else {
         return 0;
     };
     if !out_info.is_null() {
@@ -1276,14 +1320,13 @@ pub unsafe extern "C" fn ggsc_decoder_decode_into_external_buffer(
     let input = unsafe { slice::from_raw_parts(data, data_len) };
     let ext = unsafe { &*dst_buf };
 
-    let res = catch_unwind(AssertUnwindSafe(|| -> Option<GGSCDecodeInfo> {
+    let res = decoder.decode_noting_error(|decoder| -> Result<GGSCDecodeInfo, String> {
         match &mut decoder.backend {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             DecoderBackend::Metal(m) => {
-                let (is_key, timing) = m
-                    .decode_frame_into_metal_buffer(input, &ext.inner, dst_row_bytes)
-                    .ok()?;
-                Some(GGSCDecodeInfo {
+                let (is_key, timing) =
+                    m.decode_frame_into_metal_buffer(input, &ext.inner, dst_row_bytes)?;
+                Ok(GGSCDecodeInfo {
                     is_key: u8::from(is_key),
                     used_metal: 1,
                     _pad: 0,
@@ -1293,11 +1336,13 @@ pub unsafe extern "C" fn ggsc_decoder_decode_into_external_buffer(
                     total_s: timing.total_s,
                 })
             }
-            DecoderBackend::Cpu { .. } => None,
+            DecoderBackend::Cpu { .. } => {
+                Err("external buffer needs the Metal decoder".to_string())
+            }
         }
-    }));
+    });
 
-    let Ok(Some(info)) = res else {
+    let Some(info) = res else {
         return 0;
     };
     if !out_info.is_null() {
@@ -1425,6 +1470,40 @@ mod tests {
             );
             assert_eq!(dinfo.is_key, 0);
             assert_eq!(slice::from_raw_parts(out_p, out_l), &f1.recon.to_bgra()[..]);
+
+            // A failure leaves its reason, which a reset keeps and a success clears.
+            let mut why = [0 as c_char; 64];
+            assert_eq!(
+                ggsc_copy_decoder_last_error(dec_cpu, why.as_mut_ptr(), why.len()),
+                0
+            );
+            ggsc_decoder_reset(dec_cpu);
+            assert_eq!(
+                ggsc_decoder_decode_bgra(
+                    dec_cpu,
+                    f1.bytes.as_ptr(),
+                    f1.bytes.len(),
+                    &mut out_p,
+                    &mut out_l,
+                    &mut out_rb,
+                    &mut dinfo,
+                ),
+                0
+            );
+            ggsc_decoder_reset(dec_cpu);
+            let want = "inter frame without key frame";
+            assert_eq!(
+                ggsc_copy_decoder_last_error(dec_cpu, why.as_mut_ptr(), why.len()),
+                want.len()
+            );
+            assert_eq!(
+                slice::from_raw_parts(why.as_ptr().cast::<u8>(), want.len()),
+                want.as_bytes()
+            );
+            assert_eq!(
+                ggsc_copy_decoder_last_error(ptr::null(), why.as_mut_ptr(), why.len()),
+                0
+            );
 
             // If Metal GPU is available (unsandboxed M4 Pro), also test Metal encoder + Metal decoder C ABI!
             let mut err_buf = [0x7f as c_char; 16];
