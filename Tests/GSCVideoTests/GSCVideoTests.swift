@@ -809,8 +809,9 @@ private enum GSCMallocCounter {
 
 // MARK: - 3. Physical Apple-Silicon Metal GPU Encoder, Metal/CPU Parity & Full-Loop Tests
 
-@Suite(.serialized, .enabled(if: GSCRegionEncoder.isAvailable,
-                             "needs an Apple-silicon Metal 3.1 GPU (not a sandbox or paravirtual VM)"))
+@Suite(.serialized, .usesSharedSessionPool,
+       .enabled(if: GSCRegionEncoder.isAvailable,
+                "needs an Apple-silicon Metal 3.1 GPU (not a sandbox or paravirtual VM)"))
 struct GSCMetalEncoderAndLoopTests {
     final class EngineCallbackBox: @unchecked Sendable {
         let queue = DispatchQueue(label: "test.gsc4.engine")
@@ -2605,7 +2606,8 @@ struct GSCMetalEncoderAndLoopTests {
             enc.fixedQ = 24
             let outBox = Mutex<[[UInt8]]>([])
             let done = DispatchSemaphore(value: 0)
-            let startNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            // (this thread's CPU time: the work the start does, however busy the Mac is)
+            let startNS = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             let ok = queue.sync {
                 enc.start(width: w, height: h) { data, _, _ in
                     let n = outBox.withLock { arr -> Int in
@@ -2615,7 +2617,7 @@ struct GSCMetalEncoderAndLoopTests {
                     if n == frames.count { done.signal() }
                 }
             }
-            let startMS = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - startNS) / 1_000_000.0
+            let startCPUMS = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - startNS) / 1_000_000.0
             try #require(ok)
             for (i, f) in frames.enumerated() {
                 queue.sync {
@@ -2626,16 +2628,18 @@ struct GSCMetalEncoderAndLoopTests {
             }
             try #require(done.wait(timeout: .now() + 10) == .success)
             queue.sync { enc.stop() }
-            return (outBox.withLock { $0 }, startMS)
+            return (outBox.withLock { $0 }, startCPUMS)
         }
 
         let reusesBefore = GSCRegionEncoder.poolReuseCount
         let (stream1, _) = try runStream(w: width, h: height, frames: [f0, f1])
         #expect(GSCRegionEncoder.hasPooledSession, "stopped encoder parks its DPB + ring in the pool")
 
-        let (stream2, warmStartMS) = try runStream(w: width, h: height, frames: [f0, f1])
+        let (stream2, warmStartCPUMS) = try runStream(w: width, h: height, frames: [f0, f1])
         #expect(GSCRegionEncoder.poolReuseCount == reusesBefore + 1, "matching geometry must reuse pooled GPU session")
-        #expect(warmStartMS < 5.0, "pooled session start on encodeQueue must avoid DPB/pthread allocation (\(warmStartMS) ms)")
+        // (a pooled start takes about 0.1 ms, one that allocates its session at least 2)
+        #expect(warmStartCPUMS < 1.0,
+                "pooled session start on encodeQueue must avoid DPB/pthread allocation (\(warmStartCPUMS) ms of CPU)")
         #expect(stream1 == stream2, "reset pooled GPU session must produce 100% bit-exact bitstreams")
 
         // Geometry change (256×192 -> 320×192) evicts the old resolution without growing poolReuseCount.

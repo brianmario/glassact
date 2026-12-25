@@ -1286,8 +1286,9 @@ import Testing
     }
 }
 
-@Suite(.serialized, .enabled(if: GSCRegionEncoder.isAvailable,
-                             "needs an Apple-silicon Metal 3.1 GPU (not a sandbox or paravirtual VM)"))
+@Suite(.serialized, .usesSharedSessionPool,
+       .enabled(if: GSCRegionEncoder.isAvailable,
+                "needs an Apple-silicon Metal 3.1 GPU (not a sandbox or paravirtual VM)"))
 struct GSCAdaptiveEffortMetalTests {
     @Test func apple7OverrideSharedSessionPoolSeedingBitExactDecodeAndOverloadEviction() throws {
         GSCRegionEncoder.releaseCachedResources()

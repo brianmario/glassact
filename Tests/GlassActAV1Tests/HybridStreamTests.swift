@@ -30,6 +30,14 @@ struct HybridStreamTests {
         let lock = NSLock()
         let ready = DispatchSemaphore(value: 0)
         var frames: [(index: Int, frame: AV1HybridEncoder.Frame?)] = []
+        var errors: [String] = []
+
+        /// What came out, for a failing expectation's message.
+        var soFar: String {
+            lock.withLock {
+                "so far: \(frames.map { "\($0.index) \($0.frame == nil ? "failed" : "ok")" }), errors: \(errors)"
+            }
+        }
     }
 
     /// Pictures pushed one at a time (each once the one before is out) or all at once give the
@@ -303,12 +311,16 @@ struct HybridStreamTests {
             encoder.failingPicture = fails ? failing : nil
             let got = Collected()
             encoder.startStream { i, r in
-                got.lock.withLock { got.frames.append((i, try? r.get())) }
+                got.lock.withLock {
+                    got.frames.append((i, try? r.get()))
+                    if case .failure(let error) = r { got.errors.append("\(i): \(error)") }
+                }
                 got.ready.signal()
             }
             for p in pictures.prefix(n) { encoder.submit(p, qindex: 96) }  // (all at once)
             for i in 0..<n {
-                try #require(got.ready.wait(timeout: .now() + 20) == .success, "picture \(i) has no output")
+                try #require(got.ready.wait(timeout: .now() + 20) == .success,
+                             "\(n) pictures, output \(i) never came; \(got.soFar)")
             }
             // (on a thread of its own: an end that waits on a gate nothing will open would hang)
             let ended = DispatchSemaphore(value: 0)
@@ -316,14 +328,15 @@ struct HybridStreamTests {
                 encoder.endStream()
                 ended.signal()
             }
-            try #require(ended.wait(timeout: .now() + 20) == .success, "the stream didn't end")
+            try #require(ended.wait(timeout: .now() + 20) == .success,
+                         "\(n) pictures, the stream didn't end; \(got.soFar)")
             let outputs = got.lock.withLock { got.frames }
-            #expect(outputs.map(\.index) == Array(0..<n), "outputs out of order")
+            #expect(outputs.map(\.index) == Array(0..<n), "outputs out of order; \(got.soFar)")
             if fails {
-                #expect(outputs.map { $0.frame != nil } == (0..<n).map { $0 < failing }, "\(outputs.map { $0.frame != nil })")
+                #expect(outputs.map { $0.frame != nil } == (0..<n).map { $0 < failing }, "\(got.soFar)")
             } else {
                 let frames = outputs.compactMap(\.frame)
-                try #require(frames.count == n, "the stream after the failure failed")
+                try #require(frames.count == n, "the stream after the failure failed; \(got.soFar)")
                 #expect(frames[0].params.frame_type != UInt8(AV1G_FRAME_INTER))
                 try Self.expectDecodesExactly(frames[...], width: width, height: height, "the stream after the failure")
             }
