@@ -740,6 +740,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
             let ransSlot = ctx.nextRansSlot
             ctx.nextRansSlot = (ransSlot + 1) & 1
+            let ransSlotFree = ctx.ransSlotFree[Int(ransSlot)]
+            ransSlotFree.wait()
 
             var prepInfo = GGSCEncodeInfo()
             let fallbackPtr: UnsafePointer<UInt8>? = slotLease.externalBuf == nil
@@ -762,6 +764,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             ctx.releaseSlot(slotLease, valid: true)
 
             guard prepOK != 0 else {
+                ransSlotFree.signal()
                 ctx.streamNeedsKey = true
                 handedToRans = true
                 ransQueue.async { [weak self] in
@@ -806,6 +809,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             handedToRans = true
             ransQueue.async { [weak self] in
                 defer { ctx.finishWorkItem() }
+                // (The payload is copied out below; the slot is free once this stage is over.)
+                defer { ransSlotFree.signal() }
                 if ctx.cancelled.load(ordering: .sequentiallyConsistent) {
                     return
                 }
@@ -1968,6 +1973,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         private(set) var encoder: OpaquePointer?
         var streamNeedsKey = true
         var nextRansSlot: UInt32 = 0
+        /// One per rANS token slot: taken before a frame is prepared into it, given back once that
+        /// frame's rANS stage is over. The slot's own mutex doesn't hold it in between, so a frame
+        /// waiting for the rANS queue would be overwritten by the one after next. Never waited on
+        /// from the rANS queue.
+        let ransSlotFree = [DispatchSemaphore(value: 1), DispatchSemaphore(value: 1)]
 
         private let ringLock = NSLock()
         private var slots: [RingSlot]
