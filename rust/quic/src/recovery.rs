@@ -101,6 +101,8 @@ impl SentPacket {
 pub struct RateSample {
     pub bytes_per_s: u64,
     pub min_rtt_us: u64,
+    /// This ACK's round trip, unsmoothed.
+    pub rtt_us: u64,
     /// The packet was sent while the window wasn't limiting: the rate may be the application's.
     pub app_limited: bool,
     /// The connection's delivered-bytes count, for counting round trips.
@@ -189,6 +191,15 @@ impl Controller for NewReno {
 /// - the bandwidth is the largest sample over the last 10 window-limited rounds: rounds where the
 ///   application, not the window, limited the rate don't age it, so an idle spell keeps it;
 /// - loss doesn't shrink the window (BBRv1 also ignores random loss).
+///
+/// A window of 2 × bandwidth × min RTT can't hold the rate once the round trip stays past twice its
+/// minimum: the window limits the rate, the rate sets the next window, and the two shrink together to
+/// four packets. So the round trip the window allows for can be raised above the minimum:
+/// - once `patience` more window-limited rounds averaged past twice what's allowed than didn't, the
+///   usual round trip is allowed instead, if the rate has fallen too, and kept only if the rate rises
+///   with it. If it doesn't, the link is the limit and the round trip was the window's own queue;
+/// - it follows the usual round trip down, and when a queue may be hiding a shorter path, the window
+///   drains to four packets to look (`RECHECK_US`).
 pub struct DeliveryRate {
     mds: u64,
     cwnd: u64,
@@ -202,6 +213,49 @@ pub struct DeliveryRate {
     full_bw_rounds: u32,
     filled: bool,
     min_rtt: u64,
+    /// This round's round trips: their sum and count.
+    round_rtt: (u64, u64),
+    /// The usual round trip: an average over about eight rounds.
+    usual_rtt: u64,
+    /// Window-limited rounds that averaged past twice the allowed round trip, less those that didn't,
+    /// and how many it takes to raise it: doubles each time that didn't help.
+    long_rounds: u32,
+    patience: u32,
+    /// The usual round trip when a raise last didn't help. Well past it, `patience` starts over.
+    failed_rtt: u64,
+    /// The highest bandwidth since a raise last didn't help: that showed what the link carries.
+    peak_bw: u64,
+    raised: Option<Raised>,
+}
+
+/// How long a raised round trip stands without a round near it.
+const RECHECK_US: u64 = 10_000_000;
+/// Long rounds before the allowed round trip is raised, at first and at most. After a drop in the
+/// link's rate, the bandwidth's 10 rounds keep the window too large and the rounds long that long.
+const PATIENCE: (u32, u32) = (16, 128);
+/// Window-limited rounds a raise has to show a higher rate.
+const TRIAL_ROUNDS: u32 = 4;
+
+/// A raise that hasn't shown a higher rate yet.
+#[derive(Clone, Copy)]
+struct Trial {
+    /// The round trip allowed, and the rate, before it.
+    rtt: u64,
+    rate: u64,
+    /// Window-limited rounds so far.
+    rounds: u32,
+}
+
+/// A round trip allowed above the path's minimum.
+#[derive(Clone, Copy)]
+struct Raised {
+    rtt: u64,
+    /// Until the rate has risen by a quarter.
+    trial: Option<Trial>,
+    /// When a round that the window didn't limit last averaged near `rtt`.
+    confirmed: u64,
+    /// Rounds spent at four packets: one drains the path, the next measures it.
+    draining: Option<u32>,
 }
 
 impl DeliveryRate {
@@ -220,6 +274,13 @@ impl DeliveryRate {
             full_bw_rounds: 0,
             filled: false,
             min_rtt: 0,
+            round_rtt: (0, 0),
+            usual_rtt: 0,
+            long_rounds: 0,
+            patience: PATIENCE.0,
+            failed_rtt: 0,
+            peak_bw: 0,
+            raised: None,
         }
     }
 
@@ -239,13 +300,103 @@ impl DeliveryRate {
     pub fn target(&self) -> u64 {
         // Gains as fractions: 2.89 ≈ 2/ln 2 in startup, 2 after.
         let (num, den) = if self.filled { (2, 1) } else { (289, 100) };
-        (self.max_bw() * self.min_rtt / 1_000_000 * num / den).max(4 * self.mds)
+        (self.max_bw() * self.allowed_rtt() / 1_000_000 * num / den).max(4 * self.mds)
+    }
+
+    /// The round trip the window allows for.
+    fn allowed_rtt(&self) -> u64 {
+        self.raised.map_or(self.min_rtt, |r| r.rtt)
+    }
+
+    fn draining(&self) -> bool {
+        self.raised.is_some_and(|r| r.draining.is_some())
+    }
+
+    /// A round ended with `s`: raises, keeps or lowers the round trip the window allows for.
+    fn end_round(&mut self, now: u64, s: &RateSample) {
+        let round = self.round_rtt.0 / self.round_rtt.1.max(1);
+        self.round_rtt = (0, 0);
+        self.usual_rtt = if self.usual_rtt == 0 {
+            round
+        } else {
+            (7 * self.usual_rtt + round) / 8
+        };
+        let bw = self.max_bw();
+        self.peak_bw = self.peak_bw.max(bw);
+        if let Some(mut r) = self.raised {
+            match r.draining {
+                Some(0) => r.draining = Some(1),
+                Some(_) => {
+                    r.rtt = r.rtt.min(round);
+                    (r.draining, r.confirmed, self.usual_rtt) = (None, now, round);
+                }
+                None => {
+                    // Jitter moves the average too: only a clear drop is a shorter path.
+                    if self.usual_rtt < r.rtt - r.rtt / 4 {
+                        r.rtt = self.usual_rtt;
+                    }
+                    // A full window's own queue can look like the longer path.
+                    if s.app_limited && round <= r.rtt + r.rtt / 4 {
+                        r.confirmed = now;
+                    }
+                    if let Some(t) = &mut r.trial {
+                        t.rounds += !s.app_limited as u32;
+                        if bw >= t.rate + t.rate / 4 {
+                            r.trial = None;
+                            self.patience = PATIENCE.0;
+                        } else if t.rounds >= TRIAL_ROUNDS {
+                            r.rtt = r.rtt.min(t.rtt);
+                            r.trial = None;
+                            self.patience = (self.patience * 2).min(PATIENCE.1);
+                            (self.failed_rtt, self.peak_bw) = (self.usual_rtt, bw);
+                        }
+                    }
+                    if r.trial.is_none() && now.saturating_sub(r.confirmed) >= RECHECK_US {
+                        r.draining = Some(0);
+                    }
+                }
+            }
+            // Twice the minimum covers a round trip this close to it.
+            self.raised = (r.rtt > self.min_rtt + self.min_rtt / 4).then_some(r);
+            self.cwnd = self.cwnd.min(self.target());
+            if r.trial.is_some() || r.draining.is_some() {
+                self.long_rounds = 0;
+                return;
+            }
+        }
+        if !self.filled || s.app_limited {
+            return;
+        }
+        if round <= 2 * self.allowed_rtt() {
+            // Not back to none: jitter around the limit has short rounds too.
+            self.long_rounds = self.long_rounds.saturating_sub(1);
+            return;
+        }
+        self.long_rounds += 1;
+        if self.usual_rtt > self.failed_rtt + self.failed_rtt / 2 {
+            self.patience = PATIENCE.0;
+        }
+        // On a link that's simply full, the rate hasn't fallen. At four packets it may never have risen.
+        let fell = bw < self.peak_bw - self.peak_bw / 4 || self.cwnd <= 4 * self.mds;
+        if self.long_rounds >= self.patience && fell {
+            self.long_rounds = 0;
+            self.raised = Some(Raised {
+                rtt: self.usual_rtt,
+                trial: Some(Trial {
+                    rtt: self.allowed_rtt(),
+                    rate: bw,
+                    rounds: 0,
+                }),
+                confirmed: now,
+                draining: None,
+            });
+        }
     }
 }
 
 impl Controller for DeliveryRate {
     fn window(&self) -> u64 {
-        self.cwnd
+        if self.draining() { 4 * self.mds } else { self.cwnd }
     }
 
     fn on_acked(&mut self, _now: u64, p: &SentPacket) {
@@ -266,26 +417,35 @@ impl Controller for DeliveryRate {
 
     fn describe(&self) -> String {
         format!(
-            "filled {} max_bw {} B/s min_rtt {} µs target {}",
+            "filled {} max_bw {} B/s min_rtt {} µs allowed {} µs target {}",
             self.filled,
             self.max_bw(),
             self.min_rtt,
+            self.allowed_rtt(),
             self.target()
         )
     }
 
-    fn on_rate_sample(&mut self, _now: u64, s: &RateSample) {
+    fn on_rate_sample(&mut self, now: u64, s: &RateSample) {
         self.min_rtt = if self.min_rtt == 0 {
             s.min_rtt_us
         } else {
             self.min_rtt.min(s.min_rtt_us)
         };
+        self.round_rtt.0 += s.rtt_us;
+        self.round_rtt.1 += 1;
         let new_round = s.prior_delivered >= self.next_round_delivered;
+        let drained = self.draining();
         if new_round {
+            self.end_round(now, s);
             self.next_round_delivered = s.delivered;
-            if !s.app_limited {
-                self.bw_round += 1;
-            }
+        }
+        if drained {
+            // Four packets a round say nothing about the link's rate.
+            return;
+        }
+        if new_round && !s.app_limited {
+            self.bw_round += 1;
         }
         // An application-limited sample only counts if it raises the estimate.
         if !s.app_limited || s.bytes_per_s > self.max_bw() {
@@ -309,6 +469,10 @@ impl Controller for DeliveryRate {
 
     fn on_path_migration(&mut self) {
         self.min_rtt = 0;
+        self.raised = None;
+        (self.round_rtt, self.usual_rtt) = ((0, 0), 0);
+        (self.long_rounds, self.patience) = (0, PATIENCE.0);
+        (self.failed_rtt, self.peak_bw) = (0, 0);
     }
 }
 
@@ -542,6 +706,7 @@ impl<C: Controller> Recovery<C> {
                 let s = RateSample {
                     bytes_per_s: (self.delivered - p.delivered) * 1_000_000 / interval,
                     min_rtt_us: self.min_rtt,
+                    rtt_us: self.latest_rtt,
                     app_limited: !p.cwnd_limited,
                     delivered: self.delivered,
                     prior_delivered: p.delivered,
