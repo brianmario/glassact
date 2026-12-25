@@ -451,13 +451,26 @@ public enum HostDialPlan {
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
+    /// A LAN round trip this short is taken at once. Of 20 probes each, 14 over Ethernet were under
+    /// it (median 1.5 ms), and none to the same Host's Wi-Fi address (4.3 ms and up, median 5.6 ms).
+    static let promptLANRTTUS: UInt64 = 2_000
+    /// How long a slower LAN winner waits for the recheck. A wired probe takes 16–46 ms, most of it
+    /// the handshake's signatures.
+    static let lanRecheckSeconds = 0.06
+
     /// Races multiple candidate endpoints with a 150 ms direct-LAN head-start using 1-RTT
     /// full-MTU (`1,200 B`) `SignInClient(.query)` probes before opening the session transport,
     /// staggering secondary LAN candidates and cancelling losing in-flight probes and timers as
     /// soon as a winner finishes (or when the returned cancellation closure is invoked).
     /// Falls back cleanly to `candidates[fallbackIndex]` if the Host is an older pre-`26.12.7`
     /// build without `glassact-signin` or if all preflight probes time out (§12).
-    /// `schedule` runs the stagger and head-start timers; tests pass a clock they advance by hand.
+    ///
+    /// The first answer wins, with one exception. A probe sent before the Host listens (it is
+    /// restarting, say) is lost, and QUIC resends it only after 1 s, so a path probed a little later
+    /// can win on timing alone. When a LAN path wins with a round trip over `promptLANRTTUS` while
+    /// LAN addresses probed before it are still silent, those are probed again, once, for up to
+    /// `lanRecheckSeconds`, and the shortest round trip wins.
+    /// `schedule` runs the race's timers; tests pass a clock they advance by hand.
     @discardableResult
     public static func selectBestCandidate(
         candidates: [Candidate],
@@ -516,11 +529,21 @@ public enum HostDialPlan {
             var tailscaleIPv6Launched = false
             var nextProbeID = 0
             var activeProbeIDs = Set<Int>()
+            /// Probes the recheck dropped before their cancel closure was stored.
+            var droppedProbeIDs = Set<Int>()
             var inFlightCancels: [Int: @Sendable () -> Void] = [:]
             var lanStaggerWork: DispatchWorkItem?
             var tailscaleWork: DispatchWorkItem?
             var tailscaleIPv6Work: DispatchWorkItem?
             var mismatch: (endpoint: HostEndpoint, presented: String?)?
+            /// LAN probes not answered yet, by probe ID, as indices into `lanCandidates`.
+            var silentLAN: [Int: Int] = [:]
+            /// Set while a slower LAN winner waits for the recheck: the best answer so far.
+            var best: (candidate: Candidate, rttUS: UInt64)?
+            var recheckRemaining = 0
+            var recheckWork: DispatchWorkItem?
+            /// The first round is still open: nobody has won it, and nobody cancelled.
+            var isRacing: Bool { !finished && best == nil }
 
             init(total: Int, lanTotal: Int, primaryTailscaleTotal: Int) {
                 self.remaining = total
@@ -535,6 +558,8 @@ public enum HostDialPlan {
                 tailscaleWork = nil
                 tailscaleIPv6Work?.cancel()
                 tailscaleIPv6Work = nil
+                recheckWork?.cancel()
+                recheckWork = nil
                 let cancels = Array(inFlightCancels.values)
                 inFlightCancels.removeAll()
                 return cancels
@@ -547,12 +572,81 @@ public enum HostDialPlan {
             primaryTailscaleTotal: primaryTailscaleCandidates.count
         )
 
-        @Sendable func launch(_ cand: Candidate) {
+        let startedNS = DispatchTime.now().uptimeNanoseconds
+
+        @Sendable func finish(with winner: Candidate, rttUS: UInt64?, rechecked: Bool) {
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - startedNS) / 1_000_000
+            SessionLog.shared.write("dial_race", "winner=\(winner.endpoint.normalizedKey)"
+                + " rtt_us=\(rttUS.map(String.init) ?? "-") ms=\(String(format: "%.0f", ms))"
+                + " rechecked=\(rechecked ? 1 : 0)"
+                + " order=\(candidates.map(\.endpoint.normalizedKey).joined(separator: ","))")
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(.selected(winner)) }
+            }
+        }
+
+        /// Ends the recheck with the best answer so far.
+        @Sendable func finishRecheck() {
+            let ended: (best: (candidate: Candidate, rttUS: UInt64), cancels: [@Sendable () -> Void])? =
+                state.lock.withLock {
+                    guard !state.finished, let best = state.best else { return nil }
+                    state.finished = true
+                    return (best, state.stopAllPendingLocked())
+                }
+            guard let ended else { return }
+            for cancel in ended.cancels { cancel() }
+            finish(with: ended.best.candidate, rttUS: ended.best.rttUS, rechecked: true)
+        }
+
+        @Sendable func recheck(_ cand: Candidate) {
             let probeID: Int? = state.lock.withLock {
                 guard !state.finished else { return nil }
                 let id = state.nextProbeID
                 state.nextProbeID += 1
                 state.activeProbeIDs.insert(id)
+                return id
+            }
+            guard let probeID else { return }
+            let cancelFn = runProbe(cand.endpoint, pin, cand.boundInterfaceIndex, probeTimeoutSeconds) { outcome in
+                let done: Bool = state.lock.withLock {
+                    state.inFlightCancels.removeValue(forKey: probeID)
+                    guard state.activeProbeIDs.remove(probeID) != nil, !state.finished,
+                          let best = state.best else { return false }
+                    state.recheckRemaining -= 1
+                    if outcome.response != nil && !outcome.hostKeyMismatch && outcome.hostFingerprint == pin,
+                       let rtt = outcome.rttUS, rtt < best.rttUS {
+                        state.best = (cand, rtt)
+                        if rtt <= promptLANRTTUS { return true }
+                    }
+                    return state.recheckRemaining <= 0
+                }
+                if done { finishRecheck() }
+            }
+            keepCancel(cancelFn, forProbe: probeID)
+        }
+
+        /// Keeps a launched probe's cancel closure, or runs it if the probe was dropped meanwhile.
+        @Sendable func keepCancel(_ cancelFn: @escaping @Sendable () -> Void, forProbe probeID: Int) {
+            let cancelNow: Bool = state.lock.withLock {
+                if state.droppedProbeIDs.remove(probeID) != nil { return true }
+                guard state.activeProbeIDs.contains(probeID) else { return false } // already answered
+                if state.finished {
+                    state.activeProbeIDs.remove(probeID)
+                    return true
+                }
+                state.inFlightCancels[probeID] = cancelFn
+                return false
+            }
+            if cancelNow { cancelFn() }
+        }
+
+        @Sendable func launch(_ cand: Candidate, lanIndex: Int? = nil) {
+            let probeID: Int? = state.lock.withLock {
+                guard state.isRacing else { return nil }
+                let id = state.nextProbeID
+                state.nextProbeID += 1
+                state.activeProbeIDs.insert(id)
+                state.silentLAN[id] = lanIndex
                 return id
             }
             guard let probeID else { return }
@@ -562,13 +656,32 @@ public enum HostDialPlan {
                     case none
                     case advance(lan: Bool, tailscale: Bool, tailscaleIPv6: Bool)
                     case win(Candidate, [@Sendable () -> Void])
+                    case recheck([Candidate], [@Sendable () -> Void])
                     case allFailed((endpoint: HostEndpoint, presented: String?)?, [@Sendable () -> Void])
                 }
                 let action: Action = state.lock.withLock {
                     state.activeProbeIDs.remove(probeID)
                     state.inFlightCancels.removeValue(forKey: probeID)
-                    guard !state.finished else { return .none }
+                    state.silentLAN.removeValue(forKey: probeID)
+                    guard state.isRacing else { return .none }
                     if outcome.response != nil && !outcome.hostKeyMismatch && outcome.hostFingerprint == pin {
+                        if let lanIndex, let rtt = outcome.rttUS, rtt > promptLANRTTUS {
+                            // Not `.local` names: they resolve to an address already in the list, slowly.
+                            let silent = state.silentLAN.values.sorted()
+                                .filter { $0 < lanIndex && !lanCandidates[$0].endpoint.isLocalBonjour }
+                            if !silent.isEmpty {
+                                state.best = (cand, rtt)
+                                state.recheckRemaining = silent.count
+                                let cancels = state.stopAllPendingLocked()
+                                state.droppedProbeIDs = state.activeProbeIDs
+                                state.activeProbeIDs.removeAll()
+                                state.silentLAN.removeAll()
+                                let work = DispatchWorkItem { finishRecheck() }
+                                state.recheckWork = work
+                                schedule(lanRecheckSeconds, work)
+                                return .recheck(silent.map { lanCandidates[$0] }, cancels)
+                            }
+                        }
                         state.finished = true
                         let cancels = state.stopAllPendingLocked()
                         return .win(cand, cancels)
@@ -631,9 +744,10 @@ public enum HostDialPlan {
                     }
                 case let .win(winner, cancels):
                     for cancel in cancels { cancel() }
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated { completion(.selected(winner)) }
-                    }
+                    finish(with: winner, rttUS: outcome.rttUS, rechecked: false)
+                case let .recheck(silent, cancels):
+                    for cancel in cancels { cancel() }
+                    for cand in silent { recheck(cand) }
                 case let .allFailed(mismatch, cancels):
                     for cancel in cancels { cancel() }
                     DispatchQueue.main.async {
@@ -645,6 +759,8 @@ public enum HostDialPlan {
                                     presented: mismatch.presented
                                 ))
                             } else {
+                                SessionLog.shared.write(
+                                    "dial_race", "winner=- fallback=\(fallback.endpoint.normalizedKey)")
                                 completion(.selected(fallback))
                             }
                         }
@@ -652,22 +768,13 @@ public enum HostDialPlan {
                 }
             }
 
-            let shouldCancelNow: Bool = state.lock.withLock {
-                guard !state.finished, state.activeProbeIDs.contains(probeID) else {
-                    return state.finished && state.activeProbeIDs.remove(probeID) != nil
-                }
-                state.inFlightCancels[probeID] = cancelFn
-                return false
-            }
-            if shouldCancelNow {
-                cancelFn()
-            }
+            keepCancel(cancelFn, forProbe: probeID)
         }
 
         @Sendable func scheduleLANStaggerLocked() {
             state.lanStaggerWork?.cancel()
             state.lanStaggerWork = nil
-            guard !state.finished, state.nextLANIndex < lanCandidates.count else { return }
+            guard state.isRacing, state.nextLANIndex < lanCandidates.count else { return }
             let work = DispatchWorkItem {
                 launchNextStaggeredLAN()
             }
@@ -676,25 +783,25 @@ public enum HostDialPlan {
         }
 
         @Sendable func launchNextStaggeredLAN() {
-            let nextCand: Candidate? = state.lock.withLock {
-                guard !state.finished, state.nextLANIndex < lanCandidates.count else {
+            let next: Int? = state.lock.withLock {
+                guard state.isRacing, state.nextLANIndex < lanCandidates.count else {
                     state.lanStaggerWork?.cancel()
                     state.lanStaggerWork = nil
                     return nil
                 }
-                let cand = lanCandidates[state.nextLANIndex]
+                let index = state.nextLANIndex
                 state.nextLANIndex += 1
                 scheduleLANStaggerLocked()
-                return cand
+                return index
             }
-            if let nextCand {
-                launch(nextCand)
+            if let next {
+                launch(lanCandidates[next], lanIndex: next)
             }
         }
 
         @Sendable func launchTailscaleIPv6IfNeeded() {
             let shouldLaunch: Bool = state.lock.withLock {
-                guard !state.finished, !state.tailscaleIPv6Launched else { return false }
+                guard state.isRacing, !state.tailscaleIPv6Launched else { return false }
                 state.tailscaleIPv6Launched = true
                 state.tailscaleIPv6Work?.cancel()
                 state.tailscaleIPv6Work = nil
@@ -708,7 +815,7 @@ public enum HostDialPlan {
 
         @Sendable func launchTailscaleIfNeeded() {
             let shouldLaunch: Bool = state.lock.withLock {
-                guard !state.finished, !state.tailscaleLaunched else { return false }
+                guard state.isRacing, !state.tailscaleLaunched else { return false }
                 state.tailscaleLaunched = true
                 state.tailscaleWork?.cancel()
                 state.tailscaleWork = nil
@@ -723,7 +830,7 @@ public enum HostDialPlan {
                     launch(cand)
                 }
                 state.lock.withLock {
-                    guard !state.finished, !state.tailscaleIPv6Launched else { return }
+                    guard state.isRacing, !state.tailscaleIPv6Launched else { return }
                     let work = DispatchWorkItem {
                         launchTailscaleIPv6IfNeeded()
                     }
@@ -741,14 +848,14 @@ public enum HostDialPlan {
             launchNextStaggeredLAN()
         } else {
             state.lock.withLock { state.nextLANIndex = lanCandidates.count }
-            for cand in lanCandidates {
-                launch(cand)
+            for (index, cand) in lanCandidates.enumerated() {
+                launch(cand, lanIndex: index)
             }
         }
 
         if delayTailscale {
             state.lock.withLock {
-                guard !state.finished, !state.tailscaleLaunched else { return }
+                guard state.isRacing, !state.tailscaleLaunched else { return }
                 let work = DispatchWorkItem {
                     launchTailscaleIfNeeded()
                 }

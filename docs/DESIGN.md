@@ -2948,7 +2948,13 @@ All connections:
   and given a `50 ms` `tailscaleIPv6DelaySeconds` head-start, advancing immediately
   if an earlier probe fails), and all losing
   in-flight probes and timers cancel immediately via
-  `SignInClient.sendCancellable` once a winner finishes; across
+  `SignInClient.sendCancellable` once a winner finishes. The first answer wins,
+  with one exception: a probe sent before the Host listens (it is restarting into
+  an update, say) is lost, and QUIC resends it only after 1 s, so a path probed
+  later could win on timing alone. A LAN winner with a round trip over 2 ms
+  therefore probes again, once and for at most 60 ms, the LAN literals that were
+  probed before it and are still silent, and the shortest round trip wins. Each
+  race writes one `dial_race` line to the Viewer's log. Across
   `ReconnectPolicy` attempts, fallback dials rotate across all known candidates, and
   `QUICServer.adoptSession` lets the *same* authenticated Viewer certificate
   supersede its own stale established session immediately so walk-out-the-door
