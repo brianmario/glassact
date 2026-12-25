@@ -522,6 +522,30 @@ flight, 0 unsent. Two more tests cover it: `a_second_ack_for_a_resent_range_leav
 and, through a whole connection, `a_probe_for_delivered_video_does_not_strand_the_unacked_count`
 (60,000 of 123,000 delivered bytes still counted before the fix, 0 after).
 
+### A Host on Ethernet and Wi-Fi in one subnet didn't answer on some of its addresses (2026-12-24)
+
+The listener read packets with `recvfrom` and replied with `sendto`, so macOS chose the source
+address, and a Viewer's connected socket drops a reply from an address it didn't dial. It now
+replies from the address each packet was sent to (DESIGN §6).
+
+A test listener on an Apple M1 iMac (8-core M1, 8-core Apple7 GPU, 16 GB) with both interfaces up,
+dialled from an M4 Pro on the same subnet, 5 tries each:
+
+| Host address dialled | `sendto` | Source set |
+|---|---|---|
+| Ethernet IPv4 | 5/5 | 5/5 |
+| Wi-Fi IPv4 | **0/5** | 5/5 |
+| Ethernet IPv6 (unique local) | **0/5** | 5/5 |
+| Wi-Fi IPv6 (unique local) | 5/5 | 5/5 |
+| Link-local IPv6, both interfaces | 20/20 | 20/20 |
+
+- **Naming the interface as well** got 1/5 on Wi-Fi IPv4, so it is left to the system.
+- **`IPV6_PKTINFO` for an IPv4 peer** on the dual-stack socket sends without an error but ignores the
+  source; IPv4 needs `IP_PKTINFO`.
+- **Cost per 1,232 B packet** (loopback C microbenchmark, medians of 400 runs of 200, two passes, load
+  3–5): receive 1.10–1.15 → 1.19–1.24 µs; send 3.35 → 3.38–3.40 µs on IPv6 and 4.30–4.33 → 3.46 µs on
+  IPv4. No `glassact-bench` trace covers the socket calls.
+
 ### A stalled video flight on a proven LAN restarts at full quality instead of a compact sync (2026-12-24)
 
 Apple M4 Pro, macOS 27.3, load average 3.6. When a video flight blew its delivery budget
