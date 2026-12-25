@@ -228,7 +228,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
 
         enum Outcome: @unchecked Sendable {
             case decoded(CVPixelBuffer, GGSCDecodeInfo)
-            case bitstreamError
+            case bitstreamError(reason: String)
             case stalled
             case poolUnavailable
         }
@@ -474,8 +474,9 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
             }
 
             guard rc != 0, !requireKey || info.is_key != 0 else {
+                let reason = GSCRegionDecoder.failureReason(decoder, decoded: rc != 0)
                 ggsc_decoder_reset(decoder)
-                return .bitstreamError
+                return .bitstreamError(reason: reason)
             }
             return .decoded(pixelBuffer, info)
         }
@@ -505,6 +506,9 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
     public let backend: Backend
     public private(set) var stats = Stats()
     public private(set) var lastDecodeStalled = false
+    public private(set) var lastDecodeFailure: String?
+    /// Inter frames decoded since the last key frame.
+    private var framesSinceKey = 0
     package private(set) var nativeOutput = false
     package var nativeRequiresEvenDimensions: Bool { false }
     package var hasPendingDecode: Bool { pendingDecode }
@@ -680,9 +684,14 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
         completion: @escaping @Sendable (NativeVideoFrame?) -> Void
     ) -> Bool {
         lastDecodeStalled = false
+        lastDecodeFailure = nil
         guard nativeOutput, !hasPendingDecode, !colorMode.is10Bit, !data.isEmpty,
               !awaitingSync || sync, let box = nativeBox
-        else { return false }
+        else {
+            noteFailure("not submitted: native=\(nativeOutput) pending=\(hasPendingDecode)"
+                + " session=\(nativeBox != nil)", data: data, sync: sync, keyRequired: awaitingSync)
+            return false
+        }
 
         let requireKey = awaitingSync
         submissionGeneration &+= 1
@@ -715,6 +724,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
                     width: self.width,
                     height: self.height
                 ) else {
+                    self.noteFailure("no native frame", data: data, sync: sync, keyRequired: requireKey)
                     self.setNativeOutput(false)
                     self.awaitingSync = true
                     self.stats.failures &+= 1
@@ -725,14 +735,16 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
                 self.recordTiming(info)
                 completion(frame)
 
-            case .bitstreamError:
+            case let .bitstreamError(reason):
                 // DPB was already reset in place on `box.queue`; keep the warm DPB and
                 // 3-buffer `IOSurface` pool alive for the incoming `SYNC_REQUEST` keyframe.
+                self.noteFailure(reason, data: data, sync: sync, keyRequired: requireKey)
                 self.awaitingSync = true
                 self.stats.failures &+= 1
                 completion(nil)
 
             case .stalled:
+                self.noteFailure("stalled", data: data, sync: sync, keyRequired: requireKey)
                 self.stats.stalls &+= 1
                 self.stats.failures &+= 1
                 self.lastDecodeStalled = true
@@ -742,6 +754,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
             case .poolUnavailable:
                 // Restricted environment without `IOSurface` (or explicit `.metal` refusal):
                 // fall back cleanly to the synchronous CPU overlay path on the next sync frame.
+                self.noteFailure("no output buffer", data: data, sync: sync, keyRequired: requireKey)
                 self.setNativeOutput(false)
                 self.awaitingSync = true
                 self.stats.failures &+= 1
@@ -832,6 +845,7 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
     public func decode(_ data: [UInt8], sync: Bool,
                        onPixels: (_ pixels: UnsafeRawBufferPointer, _ bytesPerRow: Int) -> Void) -> Bool {
         lastDecodeStalled = false
+        lastDecodeFailure = nil
         guard !nativeOutput, !colorMode.is10Bit, !data.isEmpty, width > 0, height > 0 else { return false }
         if awaitingSync && !sync { return false }
         if decoder == nil, !storedConfig.isEmpty {
@@ -869,6 +883,8 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
               outLen >= minTotalBytes,
               !awaitingSync || info.is_key != 0
         else {
+            noteFailure(Self.failureReason(decoder, decoded: rc != 0), data: data, sync: sync,
+                        keyRequired: awaitingSync)
             ggsc_decoder_reset(decoder)
             awaitingSync = true
             stats.failures &+= 1
@@ -881,7 +897,31 @@ public final class GSCRegionDecoder: NativeVideoRegionDecoder, @unchecked Sendab
         return true
     }
 
+    /// Why `decoder`'s last frame was refused; read before resetting it. `decoded`: it did decode,
+    /// but wasn't the key frame (or the size) needed.
+    private static func failureReason(_ decoder: OpaquePointer, decoded: Bool) -> String {
+        if decoded { return "decoded, but not the key frame needed" }
+        var buf = [CChar](repeating: 0, count: 160)
+        let length = ggsc_copy_decoder_last_error(decoder, &buf, buf.count)
+        guard length > 0 else { return "no reason given" }
+        // (Quotes would end the log line's quoted field.)
+        return String(decoding: buf.prefix { $0 != 0 }.map { $0 == 0x22 ? 0x27 : UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    /// Keeps the failed frame's reason, size and header (from the dimensions through the
+    /// quantizers) for the Viewer's log.
+    private func noteFailure(_ reason: String, data: [UInt8], sync: Bool, keyRequired: Bool) {
+        let header = data.dropFirst(4).prefix(10).map { byte in
+            let hex = String(byte, radix: 16)
+            return hex.count == 1 ? "0" + hex : hex
+        }.joined()
+        lastDecodeFailure = "reason=\"\(reason)\" sync=\(sync ? 1 : 0) key_required=\(keyRequired ? 1 : 0)"
+            + " frames_since_key=\(framesSinceKey) bytes=\(data.count) header=\(header)"
+            + " metal=\(isUsingMetal ? 1 : 0)"
+    }
+
     private func recordTiming(_ info: GGSCDecodeInfo) {
+        framesSinceKey = info.is_key != 0 ? 0 : framesSinceKey &+ 1
         stats.framesShown &+= 1
         if info.used_metal != 0 {
             stats.metalFramesShown &+= 1
