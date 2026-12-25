@@ -2879,6 +2879,18 @@ Negotiation is additive (§12):
     when a concurrent stream write briefly consumes `cwnd`, while `revokeMedia()`
     discards any held `dg_out` datagrams immediately before the final control
     flush per INV-4).
+  - `DeliveryRate`'s window is 2 × the measured bandwidth × the path's minimum
+    round trip, and at least four packets. That can't hold the rate once the
+    round trip stays past twice its minimum (Wi-Fi's usual round trip is several
+    times its best): the window limits the rate, and the rate shrinks the next
+    window. So once 16 more window-limited rounds average past twice what the
+    window allows for than don't, it allows for the usual round trip instead, and
+    goes back unless the rate rises by a quarter within four rounds. It tries only
+    if the rate has fallen by a quarter or the window is at four packets, since a
+    link that is simply full has rounds as long; each miss doubles the wait, to
+    128 rounds, until the round trip grows by half again. A raised round trip
+    follows the usual one down, and after 10 s without a round near it that the
+    window didn't limit, two rounds at four packets drain the path to measure it.
   - Limits: 64 bidirectional streams (dynamically replenished via reliable
     `MAX_STREAMS_BIDI` frames as remotely-initiated streams close or reset,
     clearing finished receive slots via `gq_stream_ack_end`; `gq_video_abort_credits`

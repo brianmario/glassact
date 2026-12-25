@@ -49,6 +49,9 @@ Each gate is a go/no-go; the next starts only if this one passes.
      delivers the link's capacity, but its gain of 2 keeps up to a BDP queued, so control's p95 is
      38–60 ms there. NewReno keeps control at 20 ms and delivers half the capacity, or almost
      nothing at 1 % loss.
+   - Since 2026-12-24 `DeliveryRate` can allow for a longer round trip than the path's minimum. With
+     the minimum alone, the window collapsed for good once the round trip stayed past twice it.
+     `examples/window.rs` runs video over such links (BENCHMARKS "Congestion window collapse").
 3. **The relay matrix** (`spikes/ncspike-2026-11-26`, `run-pair.sh` / `vm-matrix.sh`), interleaved
    with two tunnels, on an idle Mac, 10 ms each way. Criteria, fixed before any gate 2 numbers:
    - **Control**, at 1 % and 3 % loss with 50 MB/s offered: median within 2× of two tunnels'

@@ -430,6 +430,7 @@ the numbers and the reasoning.
 | One tunnel on the group API: datagrams advertised on the stream group, a datagram flow extracted at each end | works, not adopted as is, 2026-11; issue #10 | one connection carried control, video and 12,000/12,000 datagrams a round at today's CPU; under 1–3 % emulated loss its datagrams held control pings at a 1.4–6.7 s median, against 22–43 ms on two tunnels (VM host, 2026-11-28); content priorities and an in-flight cap showed no effect, and paced under capacity control's p95 stayed 3–21× two tunnels' (loopback re-timed idle; the VM cells re-run at Mac load 3–8); macOS 27.2 only | [entry](#one-quic-tunnel-spike-on-macos-27-2026-11-26) |
 | Video rate control: split real backlog vs self-imposed pacing (`FrameGate`), account for in-flight async encoder bytes, floor `linkCapacityBytesPerSecond` by recent delivered, exclude CPU/encode-bound tile deferrals from `hostLimited` | kept | 5K `photos` `--video vt` 14 Mbit/s (500 ms buf): 97 → **100 frames**, backoffs 4 → **3**, delivered 9.30 → **10.82 Mbit/s** (target 6.26 → 8.65, final rate 10.72 → **13.53 Mbit/s**), PSNR 38.38 → **38.90 dB** (+0.52 dB), SSIM 0.9735 → 0.9746, 0 real backlog skips; `photos` 2 Mbit (`vt` / `hybrid-hevc`) and `maps` 14 Mbit (clean & power-save) unchanged; 3-frame async pipeline unit rig: worst gap >240 → **<200 ms**, peak backlog >140 → **≤100 KB** | [entry](#video-rate-control-backlog-vs-pacing-in-flight-encoder-bytes-and-link-capacity-floor-2026-12-05) |
 | Std-only Rust QUIC transport (`rust/quic`, wired `QUICTransport` `glassact-2`, branch `rust-quic`; issue #10) | wired and measured; `DeliveryRate` kept as-is, pending PR | wired `QUICTransport` vs `main` two tunnels (M4 Pro): loopback 12k burst 7.75–7.82 vs 6.39–6.70 µs/dg Host (1227 B vs 9 KB `lo0` jumbo), **5.87–5.88 vs 10.70–10.97 µs/dg Viewer** (−46 %); 20 ms relay 1–3 % loss: control p95 **28–56 ms vs 153–8,899 ms**, 8 MiB video **108–120 ms vs 1.8–3.9 s/incomplete** (16–33× faster), Host CPU **3–4.6× lower**; 2048² engine convergence **3–6.3× faster** at 1–3 % loss (3.8–8.9 vs 18.5–33.4 s) and −46 to −52 % Viewer CPU; steady bottlenecks beat `main` with 0 drop-tail losses on 2-BDP / 3 Mbit; fixed `videoBacklogBytes` (`unacked → unsent`) | [spike](#std-only-rust-quic-transport-spike-gates-1-and-3-2026-11-29), [wired](#wired-rust-quictransport-glassact-2-vs-two-tunnel-networkframework-2026-11-30) |
+| `DeliveryRate` window: allow for the usual round trip once the window limits the rate and rounds stay past twice the minimum; undone if the rate doesn't rise (replaces "kept as-is" above) | kept | simulated, 1,053 KB/s of video at 1 → 40 ms: 101 → 1,053 KB/s; full LANs and steady 20 and 80 ms paths unchanged; a 10 ms floor rejected (ping 1.7 → 19.4 ms on a full LAN) | [entry](#congestion-window-collapse-when-the-round-trip-outgrows-its-minimum-2026-12-24) |
 
 **Engine and build**
 
@@ -487,6 +488,92 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Congestion window collapse when the round trip outgrows its minimum (2026-12-24)
+
+`DeliveryRate` (`rust/quic`) sized its window as 2 × bandwidth × the smallest round trip the path
+ever had. Once the round trip stays past twice that minimum, the window limits the rate, the lower
+rate shrinks the next window, and within seconds it is four packets, for good. A LAN gets there
+easily: an Apple M1 iMac on Wi-Fi had a 1.9 ms minimum and a 4.8 ms typical round trip, and its
+window sat at four packets for 548 of 600 s. The video rate held (1,052 KB/s), but up to 299 KB
+waited unsent and two frames were skipped.
+
+Now, once 16 more window-limited rounds average past twice the round trip the window allows for than
+don't, it allows for the usual round trip instead, if the rate has also fallen by a quarter or the
+window is at four packets: on a link that is simply full, rounds are as long but the rate holds. It
+goes back unless the rate rises by a quarter within four rounds. A raised round trip follows the
+usual one down, and after 10 s with nothing to confirm it the window drains to four packets for two
+rounds to measure the path. Nothing changes on the wire.
+
+Simulated in virtual time, seed 1: 27 video frames a second and a control ping every 10 ms, means
+of seconds 20 to 33 (`cargo run --release --manifest-path rust/quic/Cargo.toml --example window`;
+"before" is the same example with `recovery.rs` from `c77b4f4`). Round trips change at 3 s, or 1 s
+for 1.9 to 8 ms. "Backs off" is a source that shrinks its frames while video waits unsent.
+
+| Link | Video, KB/s | Median ping, ms |
+|---|---|---|
+| 5 MB/s, 1.9 to 8 ms, 1,053 KB/s offered | 900 → **1,053** | 5.2 → 5.3 |
+| 5 MB/s, 1.9 to 8 ms, full | 911 → **4,864** | 5.2 → 9.5 |
+| 12.5 MB/s, 1 → 10 ms, 1,053 KB/s offered | 369 → **1,053** | 10.0 → 10.0 |
+| the same, backs off | 312 → **1,053** | 10.0 → 10.0 |
+| 12.5 MB/s, 1 → 15 ms, 8,100 KB/s offered | 255 → **8,100** | 15.0 → 21.0 |
+| 12.5 MB/s, 1 → 40 ms, 1,053 KB/s, backs off | 89 → **1,048** | 40.0 → 40.0 |
+| 12.5 MB/s, 1 → 95 ms, 1,053 KB/s offered (the watchdog trips first) | 43 → **1,053** | 95.0 → 95.0 |
+| 1.5 MB/s, 20 → 60 ms, 1,053 KB/s, backs off | 65 → **1,032** | 60.0 → 67.9 |
+| 5 MB/s, 3 to 30 ms, 1 % loss, full | 216 → **4,857** | 18.7 → 36.9 |
+| 5 MB/s, 5 to 60 ms, 1,053 KB/s, backs off | 96 → **1,053** | 38.0 → 40.0 |
+| 5 MB/s, 1 → 40 ms, full | 100 → **4,830** | 40.0 → 70.8 |
+| 5 MB/s, 1 ms, full, 32 KB buffer | 4,873 → 4,873 | 1.7 → 1.7 |
+| 110 MB/s, 1 ms, 1 MB frames, 512 KB buffer | 27,000 → 27,000 | 1.0 → 1.0 |
+| 5 MB/s, 20 ms, full | 4,871 → 4,871 | 39.3 → 39.3 |
+| 5 MB/s, 20 to 30 ms, full, 200 KB buffer | 4,873 → 4,873 | 46.6 → 46.6 |
+| 5 → 1 MB/s at 5 s, 20 ms, full, 100 KB buffer | 967 → 967 | 36.4 → 36.4 |
+| 375 KB/s, 80 ms, full | 357 → 357 | 150.1 → 150.1 |
+| 375 KB/s, 80 to 110 ms, full, 64 KB buffer | 359 → 359 | 175.2 → 175.2 |
+| 100 KB/s, 5 ms, full | 91 → 91 | 38.5 → 38.5 |
+| 50 KB/s, 5 ms, full | 41 → 41 | 87.7 → 90.7 |
+| 25 KB/s, 5 ms, full | 16 → 16 | 227.6 → 239.3 |
+
+Over 30 seeds of each case (`window sweep`), seconds 16 to 25 got at least 97 % of what was offered
+or of the link less headers on every link of 375 KB/s and up, but for one run of 1,080: 5 to 60 ms
+with a source that backs off, 46 %, which was back in second 23. Runs in which the delivery watchdog
+(DESIGN §4.6) would have restarted the stream fell from 270 of 1,080 to 37: all 30 at the jump to
+95 ms, where the window's 16 rounds take as long as the watchdog waits, and 7 of 30 at 5 to 60 ms.
+Both tripped in all 30 before.
+
+**What it costs.**
+
+- A full link whose window stays open queues as a full link always has: up to a second round trip
+  (40 → 70.8 ms above, for 48 times the video).
+- On a link so thin that four packets are already a queue, trying a larger window adds to the ping:
+  228 → 239 ms at 25 KB/s in the long run, and 239 → 288 ms over seconds 6 to 13, while the tries are
+  still close together.
+- A full link with a raised round trip drains every 10 s, and audio waits too long meanwhile. In
+  `window drains`, two minutes after a jump to 40 ms, 5 MB/s dropped 227 of 20,000 audio packets, 25
+  in the worst second (12,845 before), and 0.5 MB/s dropped 1,952, 56 in the worst (13,448 before).
+- When a full link's round trip rises and comes back, the larger window stays until the next drain,
+  up to 10 s: a 74 ms ping after 40 ms, and with a 100 KB buffer 4,900 dropped packets a second.
+
+**Rejected on the way.**
+
+- Allowing for at least 10 ms of round trip, the first idea. A full link still collapsed at 40 ms
+  (100 KB/s of 5 MB/s), a full 1 ms LAN's ping went from 1.7 to 19.4 ms, and a 110 MB/s link with a
+  512 KB buffer dropped 9,500 packets a second. Capped at 64 KiB: no drops there, but 12.4 ms of ping.
+- Measuring the minimum again only once the window sits at four packets: a source that backs off
+  stops filling the window before that helps, and one short round trip in Wi-Fi's jitter puts the old
+  minimum back (107 KB/s at 5 to 60 ms).
+- Starting the 16 rounds over at every short one: 1 of 30 seeds at 1.9 to 8 ms never recovered, and
+  3 to 30 ms on a full link averaged 1,384 KB/s over two minutes instead of 4,834.
+- Eight rounds to prove a raise instead of four: 262 ms instead of 239 at 25 KB/s.
+- Trying a raise although the rate hadn't fallen: a full 5 MB/s link at 20 to 30 ms overflowed its
+  200 KB buffer, 6,641 packets in 100 s against none. Limiting a try to half again the window
+  instead: 1,892, and several seeds at 5 to 60 ms never recovered.
+- Keeping the doubled wait when the round trip changes: tries that failed at 4 ms held up the jump
+  to 40 ms on 0.5 and 1.5 MB/s long enough for the watchdog to trip in every run.
+
+**Simulated only**, apart from the iMac's window above, measured before the change. The Host also
+cuts video by its own estimate of the queue, the round trip over its minimum (30 and 60 ms), so on a
+real path a jump to 40 ms or more may gain less than the table says.
 
 ### A probe for delivered video left the Host counting every later byte as undelivered (2026-12-24)
 
