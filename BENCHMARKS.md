@@ -550,6 +550,31 @@ behaviours are identical (compact sync, then tiles).
 What stalled the flight on the live Mac isn't known yet, so this changes the recovery, not the
 stall. The Host's log now has a line with the readings each time a budget is blown.
 
+### A redial during the Host's restart took Wi-Fi over Ethernet (2026-12-24)
+
+The preflight race (2026-12-21) takes the first answer. A Viewer redialled while the Host was
+restarting into an update: the Ethernet probe reached a closed port, where QUIC resends a lost
+Initial only after 1 s, and the Wi-Fi address, probed a little later, won. Now a LAN winner over
+2 ms probes the earlier, still silent LAN literals again, once, for at most 60 ms, and the shortest
+round trip wins.
+
+Live probes from an Apple M4 Pro to an Apple M1 iMac (8-core M1, 8-core Apple7 GPU, 16 GB), both with
+Ethernet and Wi-Fi on one subnet. Debug build, load average 3–6, a file key instead of the Viewer's
+Secure Enclave one; `glassact-bench` has no trace for dialling.
+
+| Path (20 probes each) | Round trip p50 (min–max) | Whole probe |
+|---|---|---|
+| Ethernet | 1.5 ms (1.3–9.4) | 16–46 ms |
+| Wi-Fi | 5.6 ms (4.3–14.9) | 23–104 ms |
+
+| Race (15 each) | Winner | Time |
+|---|---|---|
+| Normal | Ethernet, 15 of 15 | 14–39 ms |
+| First Ethernet probe dropped | Ethernet, 15 of 15 | 130–196 ms |
+
+The cost: up to 60 ms more when an earlier address is dead and the winner is over 2 ms. The dropped
+probe stands in for a restarting Host, which was not repeated live.
+
 ### Live M1 over-the-network 3-codec matrix, `4.50 MP` base-`Apple7` routing, Tier-2 `85 ms` 2-slot overlap fix, `192`-tile M1 Metal `VP8L` post-dissolve offload, double-buffered event-driven Viewer present, and `video_resync_drops` telemetry (2026-12-23)
 
 Apple M4 Pro (`Mac16,11`, 14 cores, 64 GB, macOS 27.3; `uptime` load averages `2.22–3.03` across local 5K digest and encode verification) paired over physical Gigabit/Wi-Fi LAN (`glassact-2` ALPN, `X25519MLKEM768`) with an Apple M1 iMac (8-core M1, 8-core Apple7 GPU, 16 GB; `uptime` load averages `1.85–2.64` across CLI `glassact-bench` verification and live 9-phase GUI sweeps at `2560×1440` `3.69 MP` and `3682×2380` `8.76 MP`), Release `Glass Act Host.app` / `Glass Act Viewer.app` / `glassact-bench` / `gpu-codec-bench` (`perf/apple7-routing-and-viewer-latency` off `a68196a`; zero wire or capability changes, `WireVersion.current = 4` and `GSCC_VERSION = 1` unchanged; Tier-0 5K `photos` 30 f `q = 28` digest `0x0ca7ba4007f4825d` = `3,219,133 B` bit-exact; `0` static `_MTL*` symbols in universal `arm64` + `x86_64` `libglassact_rust.a`; `INV-1..INV-10` and `INV-7` `0` steady-state heap allocations verified across `1,367` Release Swift tests, `43/43` physical-GPU `rust/gpu-codec` tests, and `61/61` `rust/quic` tests):

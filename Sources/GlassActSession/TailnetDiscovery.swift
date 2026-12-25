@@ -538,6 +538,8 @@ public enum HostDialPlan {
             var mismatch: (endpoint: HostEndpoint, presented: String?)?
             /// LAN probes not answered yet, by probe ID, as indices into `lanCandidates`.
             var silentLAN: [Int: Int] = [:]
+            /// LAN addresses probed but silent when the first answer came (for the log).
+            var silentAtFirstAnswer: [Int] = []
             /// Set while a slower LAN winner waits for the recheck: the best answer so far.
             var best: (candidate: Candidate, rttUS: UInt64)?
             var recheckRemaining = 0
@@ -574,11 +576,12 @@ public enum HostDialPlan {
 
         let startedNS = DispatchTime.now().uptimeNanoseconds
 
-        @Sendable func finish(with winner: Candidate, rttUS: UInt64?, rechecked: Bool) {
+        @Sendable func finish(with winner: Candidate, rttUS: UInt64?, silentLAN: [Int], rechecked: Bool) {
             let ms = Double(DispatchTime.now().uptimeNanoseconds - startedNS) / 1_000_000
             SessionLog.shared.write("dial_race", "winner=\(winner.endpoint.normalizedKey)"
                 + " rtt_us=\(rttUS.map(String.init) ?? "-") ms=\(String(format: "%.0f", ms))"
                 + " rechecked=\(rechecked ? 1 : 0)"
+                + " silent=\(silentLAN.map { lanCandidates[$0].endpoint.normalizedKey }.joined(separator: ","))"
                 + " order=\(candidates.map(\.endpoint.normalizedKey).joined(separator: ","))")
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { completion(.selected(winner)) }
@@ -587,15 +590,15 @@ public enum HostDialPlan {
 
         /// Ends the recheck with the best answer so far.
         @Sendable func finishRecheck() {
-            let ended: (best: (candidate: Candidate, rttUS: UInt64), cancels: [@Sendable () -> Void])? =
+            let ended: (best: (candidate: Candidate, rttUS: UInt64), silent: [Int], cancels: [@Sendable () -> Void])? =
                 state.lock.withLock {
                     guard !state.finished, let best = state.best else { return nil }
                     state.finished = true
-                    return (best, state.stopAllPendingLocked())
+                    return (best, state.silentAtFirstAnswer, state.stopAllPendingLocked())
                 }
             guard let ended else { return }
             for cancel in ended.cancels { cancel() }
-            finish(with: ended.best.candidate, rttUS: ended.best.rttUS, rechecked: true)
+            finish(with: ended.best.candidate, rttUS: ended.best.rttUS, silentLAN: ended.silent, rechecked: true)
         }
 
         @Sendable func recheck(_ cand: Candidate) {
@@ -655,7 +658,7 @@ public enum HostDialPlan {
                 enum Action {
                     case none
                     case advance(lan: Bool, tailscale: Bool, tailscaleIPv6: Bool)
-                    case win(Candidate, [@Sendable () -> Void])
+                    case win(Candidate, silentLAN: [Int], [@Sendable () -> Void])
                     case recheck([Candidate], [@Sendable () -> Void])
                     case allFailed((endpoint: HostEndpoint, presented: String?)?, [@Sendable () -> Void])
                 }
@@ -665,9 +668,10 @@ public enum HostDialPlan {
                     state.silentLAN.removeValue(forKey: probeID)
                     guard state.isRacing else { return .none }
                     if outcome.response != nil && !outcome.hostKeyMismatch && outcome.hostFingerprint == pin {
+                        state.silentAtFirstAnswer = state.silentLAN.values.sorted()
                         if let lanIndex, let rtt = outcome.rttUS, rtt > promptLANRTTUS {
                             // Not `.local` names: they resolve to an address already in the list, slowly.
-                            let silent = state.silentLAN.values.sorted()
+                            let silent = state.silentAtFirstAnswer
                                 .filter { $0 < lanIndex && !lanCandidates[$0].endpoint.isLocalBonjour }
                             if !silent.isEmpty {
                                 state.best = (cand, rtt)
@@ -684,7 +688,7 @@ public enum HostDialPlan {
                         }
                         state.finished = true
                         let cancels = state.stopAllPendingLocked()
-                        return .win(cand, cancels)
+                        return .win(cand, silentLAN: state.silentAtFirstAnswer, cancels)
                     }
                     if outcome.hostKeyMismatch, state.mismatch == nil {
                         // Only treat a Tailscale mismatch (or sole mismatch when no candidate answers)
@@ -742,9 +746,9 @@ public enum HostDialPlan {
                     if tailscaleIPv6 {
                         launchTailscaleIPv6IfNeeded()
                     }
-                case let .win(winner, cancels):
+                case let .win(winner, silentLAN, cancels):
                     for cancel in cancels { cancel() }
-                    finish(with: winner, rttUS: outcome.rttUS, rechecked: false)
+                    finish(with: winner, rttUS: outcome.rttUS, silentLAN: silentLAN, rechecked: false)
                 case let .recheck(silent, cancels):
                     for cancel in cancels { cancel() }
                     for cand in silent { recheck(cand) }
