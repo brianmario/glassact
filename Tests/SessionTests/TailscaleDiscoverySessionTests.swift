@@ -743,6 +743,54 @@ struct TailscaleDiscoverySessionTests {
         #expect(fast.launched == ["192.168.1.9", "fd00::44"])
     }
 
+    @Test @MainActor func lanWinnerOverTwoMSIsComparedWithTheAddressesListedAfterIt() async {
+        // Both of the Host's addresses answer, and Wi-Fi is first in the list. It answers before the
+        // wired probe is launched (25 ms), or while that probe is in flight (45 ms).
+        for (wifiMS, doneMS) in [(25, 45), (45, 65)] {
+            let race = await raceAgainstRestartingHost([
+                ("192.168.1.5", FakePath(answersFromMS: 0, probeMS: wifiMS, rttUS: 5_600)),
+                ("192.168.1.9", FakePath(answersFromMS: 0, probeMS: 20, rttUS: 1_500)),
+            ])
+            #expect(race.winner == "192.168.1.9", "Wi-Fi answered first, at \(wifiMS) ms")
+            #expect(race.atMS == doneMS, "the wired probe starts when Wi-Fi answers, and takes 20 ms")
+        }
+
+        // The usual order costs nothing: a prompt wired answer is taken before Wi-Fi is probed.
+        let wiredFirst = await raceAgainstRestartingHost([
+            ("192.168.1.9", FakePath(answersFromMS: 0, probeMS: 20, rttUS: 1_500)),
+            ("192.168.1.5", FakePath(answersFromMS: 0, probeMS: 25, rttUS: 5_600)),
+        ])
+        #expect(wiredFirst.winner == "192.168.1.9")
+        #expect(wiredFirst.atMS == 20)
+        #expect(wiredFirst.launched == ["192.168.1.9"])
+
+        // A saved address that no longer answers holds a slower winner for 60 ms, no longer.
+        let stale = await raceAgainstRestartingHost([
+            ("192.168.1.5", FakePath(answersFromMS: 0, probeMS: 25, rttUS: 5_600)),
+            ("192.168.1.9", FakePath(answersFromMS: .max, probeMS: 0, rttUS: 0)),
+        ])
+        #expect(stale.winner == "192.168.1.5")
+        #expect(stale.atMS == 85)
+
+        // `.local` names aren't waited for: they resolve to an address already in the list, slowly.
+        let bonjour = await raceAgainstRestartingHost([
+            ("192.168.1.5", FakePath(answersFromMS: 0, probeMS: 25, rttUS: 5_600)),
+            ("studio.local", FakePath(answersFromMS: 0, probeMS: 40, rttUS: 1_500)),
+        ])
+        #expect(bonjour.winner == "192.168.1.5")
+        #expect(bonjour.atMS == 25)
+
+        // Nor does a Host reached by an internet name wait for its LAN addresses, or the reverse.
+        for hosts in [["host.example.com", "192.168.1.9"], ["192.168.1.9", "host.example.com"]] {
+            let away = await raceAgainstRestartingHost([
+                (hosts[0], FakePath(answersFromMS: 0, probeMS: 25, rttUS: 18_000)),
+                (hosts[1], FakePath(answersFromMS: .max, probeMS: 0, rttUS: 0)),
+            ])
+            #expect(away.winner == hosts[0])
+            #expect(away.atMS == 25)
+        }
+    }
+
     @Test @MainActor func cancellingDuringTheLANRecheckDeliversNothing() async {
         let clock = ManualClock()
         var outcome: HostDialPlan.SelectOutcome?

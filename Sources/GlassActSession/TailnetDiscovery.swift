@@ -454,8 +454,8 @@ public enum HostDialPlan {
     /// A LAN round trip this short is taken at once. Of 20 probes each, 14 over Ethernet were under
     /// it (median 1.5 ms), and none to the same Host's Wi-Fi address (4.3 ms and up, median 5.6 ms).
     static let promptLANRTTUS: UInt64 = 2_000
-    /// How long a slower LAN winner waits for the recheck. A wired probe takes 16–46 ms, most of it
-    /// the handshake's signatures.
+    /// How long a slower LAN winner waits for the others to answer. A wired probe takes 16–46 ms,
+    /// most of it the handshake's signatures.
     static let lanRecheckSeconds = 0.06
 
     /// Races multiple candidate endpoints with a 150 ms direct-LAN head-start using 1-RTT
@@ -465,10 +465,11 @@ public enum HostDialPlan {
     /// Falls back cleanly to `candidates[fallbackIndex]` if the Host is an older pre-`26.12.7`
     /// build without `glassact-signin` or if all preflight probes time out (§12).
     ///
-    /// The first answer wins, with one exception. A probe sent before the Host listens (it is
-    /// restarting, say) is lost, and QUIC resends it only after 1 s, so a path probed a little later
-    /// can win on timing alone. When a LAN path wins with a round trip over `promptLANRTTUS` while
-    /// LAN addresses probed before it are still silent, those are probed again, once, for up to
+    /// The first answer wins, with one exception: the order and timing of the probes can favour the
+    /// slower of a Host's LAN paths. Its Wi-Fi address may come first in the list, or the wired
+    /// probe may be lost because the Host isn't listening yet (QUIC resends it only after 1 s). So
+    /// when a LAN path answers first with a round trip over `promptLANRTTUS`, every other LAN
+    /// literal that hasn't answered is probed, once more or for the first time, for up to
     /// `lanRecheckSeconds`, and the shortest round trip wins.
     /// `schedule` runs the race's timers; tests pass a clock they advance by hand.
     @discardableResult
@@ -538,6 +539,8 @@ public enum HostDialPlan {
             var mismatch: (endpoint: HostEndpoint, presented: String?)?
             /// LAN probes not answered yet, by probe ID, as indices into `lanCandidates`.
             var silentLAN: [Int: Int] = [:]
+            /// LAN addresses with no outcome yet, probed or not, as indices into `lanCandidates`.
+            var unansweredLAN: Set<Int>
             /// LAN addresses probed but silent when the first answer came (for the log).
             var silentAtFirstAnswer: [Int] = []
             /// Set while a slower LAN winner waits for the recheck: the best answer so far.
@@ -550,6 +553,7 @@ public enum HostDialPlan {
             init(total: Int, lanTotal: Int, primaryTailscaleTotal: Int) {
                 self.remaining = total
                 self.lanRemaining = lanTotal
+                self.unansweredLAN = Set(0..<lanTotal)
                 self.primaryTailscaleRemaining = primaryTailscaleTotal
             }
 
@@ -667,15 +671,19 @@ public enum HostDialPlan {
                     state.inFlightCancels.removeValue(forKey: probeID)
                     state.silentLAN.removeValue(forKey: probeID)
                     guard state.isRacing else { return .none }
+                    if let lanIndex { state.unansweredLAN.remove(lanIndex) }
                     if outcome.response != nil && !outcome.hostKeyMismatch && outcome.hostFingerprint == pin {
                         state.silentAtFirstAnswer = state.silentLAN.values.sorted()
-                        if let lanIndex, let rtt = outcome.rttUS, rtt > promptLANRTTUS {
+                        // `lanCandidates` also holds internet hostnames: a win there is taken at once.
+                        if cand.endpoint.isDirectLAN, let rtt = outcome.rttUS, rtt > promptLANRTTUS {
                             // Not `.local` names: they resolve to an address already in the list, slowly.
-                            let silent = state.silentAtFirstAnswer
-                                .filter { $0 < lanIndex && !lanCandidates[$0].endpoint.isLocalBonjour }
-                            if !silent.isEmpty {
+                            let others = state.unansweredLAN.sorted().filter {
+                                let endpoint = lanCandidates[$0].endpoint
+                                return endpoint.isDirectLAN && !endpoint.isLocalBonjour
+                            }
+                            if !others.isEmpty {
                                 state.best = (cand, rtt)
-                                state.recheckRemaining = silent.count
+                                state.recheckRemaining = others.count
                                 let cancels = state.stopAllPendingLocked()
                                 state.droppedProbeIDs = state.activeProbeIDs
                                 state.activeProbeIDs.removeAll()
@@ -683,7 +691,7 @@ public enum HostDialPlan {
                                 let work = DispatchWorkItem { finishRecheck() }
                                 state.recheckWork = work
                                 schedule(lanRecheckSeconds, work)
-                                return .recheck(silent.map { lanCandidates[$0] }, cancels)
+                                return .recheck(others.map { lanCandidates[$0] }, cancels)
                             }
                         }
                         state.finished = true
@@ -749,9 +757,9 @@ public enum HostDialPlan {
                 case let .win(winner, silentLAN, cancels):
                     for cancel in cancels { cancel() }
                     finish(with: winner, rttUS: outcome.rttUS, silentLAN: silentLAN, rechecked: false)
-                case let .recheck(silent, cancels):
+                case let .recheck(others, cancels):
                     for cancel in cancels { cancel() }
-                    for cand in silent { recheck(cand) }
+                    for cand in others { recheck(cand) }
                 case let .allFailed(mismatch, cancels):
                     for cancel in cancels { cancel() }
                     DispatchQueue.main.async {

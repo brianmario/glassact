@@ -554,9 +554,10 @@ stall. The Host's log now has a line with the readings each time a budget is blo
 
 The preflight race (2026-12-21) takes the first answer. A Viewer redialled while the Host was
 restarting into an update: the Ethernet probe reached a closed port, where QUIC resends a lost
-Initial only after 1 s, and the Wi-Fi address, probed a little later, won. Now a LAN winner over
-2 ms probes the earlier, still silent LAN literals again, once, for at most 60 ms, and the shortest
-round trip wins.
+Initial only after 1 s, and the Wi-Fi address, probed a little later, won. The same happens with no
+restart when the Wi-Fi address comes first in the list: it answers before Ethernet is even probed.
+Now, when the first LAN answer took over 2 ms, every other LAN literal that hasn't answered is
+probed (again, or for the first time) for at most 60 ms, and the shortest round trip wins.
 
 Live probes from an Apple M4 Pro to an Apple M1 iMac (8-core M1, 8-core Apple7 GPU, 16 GB), both with
 Ethernet and Wi-Fi on one subnet. Debug build, load average 3–6, a file key instead of the Viewer's
@@ -572,8 +573,17 @@ Secure Enclave one; `glassact-bench` has no trace for dialling.
 | Normal | Ethernet, 15 of 15 | 14–39 ms |
 | First Ethernet probe dropped | Ethernet, 15 of 15 | 130–196 ms |
 
-The cost: up to 60 ms more when an earlier address is dead and the winner is over 2 ms. The dropped
-probe stands in for a restarting Host, which was not repeated live.
+The Host's Wi-Fi IPv6 address first, then its Ethernet IPv4 one (20 races each, load average 1.5):
+
+| Race | Winner | Time p50 (min–max) |
+|---|---|---|
+| Before | Wi-Fi, 20 of 20 | 36 ms (31–43) |
+| After | Ethernet, 20 of 20 | 47 ms (40–102) |
+
+The cost: when the first LAN answer is over 2 ms, as it is for a Viewer on Wi-Fi, connecting waits
+for the Host's other LAN addresses, up to 60 ms if one is dead. A Host with one LAN address, or a
+first answer within 2 ms, costs nothing. The dropped probe stands in for a restarting Host, which was
+not repeated live, and a Viewer on Wi-Fi was not measured.
 
 ### Live M1 over-the-network 3-codec matrix, `4.50 MP` base-`Apple7` routing, Tier-2 `85 ms` 2-slot overlap fix, `192`-tile M1 Metal `VP8L` post-dissolve offload, double-buffered event-driven Viewer present, and `video_resync_drops` telemetry (2026-12-23)
 
