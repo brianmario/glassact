@@ -305,7 +305,7 @@ pub struct Phase {
 }
 
 /// A video stream Host → Viewer over a path whose round trip changes, with room to spare.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct VideoConfig<'a> {
     pub seed: u64,
     pub loss: f64,
@@ -317,6 +317,17 @@ pub struct VideoConfig<'a> {
     pub phases: &'a [Phase],
     /// The Host withholds a frame while this much is unsent (`VideoRateController.frameGate`).
     pub gate_bytes: u64,
+    /// The link drops what would queue past this; `None` queues it all.
+    pub buffer_bytes: Option<u64>,
+    /// At this time the link's rate becomes this.
+    pub step: Option<(u64, u64)>,
+    /// The source backs off as the Host's does: frames shrink by a quarter while more than
+    /// one waits unsent, and grow back by a twentieth while none does.
+    pub adapts: bool,
+    /// A control ping this often; 0 sends none.
+    pub ping_us: u64,
+    /// A 160-byte audio packet this often; 0 sends none.
+    pub audio_us: u64,
 }
 
 /// When the Host's delivery watchdog (`HostEngine.checkVideoDeliveryBudget`, Rung 0) would have
@@ -381,6 +392,13 @@ pub struct VideoSecond {
     pub max_unacked: u64,
     pub min_cwnd: u64,
     pub srtt_us: u64,
+    /// What the link's full buffer dropped.
+    pub drops: u64,
+    /// Control pings answered: the median and 95th-percentile round trips.
+    pub ping_median_us: u64,
+    pub ping_p95_us: u64,
+    /// Audio packets the Host dropped, too old before the window had room.
+    pub audio_dropped: u64,
 }
 
 pub fn run_video<C: Controller>(cfg: &VideoConfig, cc: impl Fn() -> C) -> (Vec<VideoSecond>, Option<Trip>, String) {
@@ -393,6 +411,7 @@ pub fn run_video<C: Controller>(cfg: &VideoConfig, cc: impl Fn() -> C) -> (Vec<V
     let mut rng = Rng(cfg.seed);
     let mut busy_until = 0u64;
     let frame = vec![0x5au8; cfg.frame_bytes];
+    let mut frame_len = frame.len();
     let mut buf = [0u8; 1500];
     let mut seconds = vec![
         VideoSecond {
@@ -403,12 +422,34 @@ pub fn run_video<C: Controller>(cfg: &VideoConfig, cc: impl Fn() -> C) -> (Vec<V
     ];
     let (mut now, mut next_frame) = (0u64, 0u64);
     let (mut flight, mut trip) = (Flight::default(), None);
+    let mut next_ping = if cfg.ping_us > 0 { 0 } else { u64::MAX };
+    let mut next_audio = if cfg.audio_us > 0 { 0 } else { u64::MAX };
+    let mut pings = vec![Vec::new(); seconds.len()];
     while now < cfg.end_us {
+        let link_bytes_s = cfg.step.filter(|s| now >= s.0).map_or(cfg.link_bytes_s, |s| s.1);
+        if now >= next_ping {
+            host.write_control(format!("P{now}\n").as_bytes());
+            next_ping += cfg.ping_us;
+        }
+        if now >= next_audio {
+            host.send_audio_datagram(now, &[0xa5; 160]);
+            next_audio += cfg.audio_us;
+        }
+        let dropped = host.stats.datagrams_dropped_send;
         let sec = &mut seconds[(now / 1_000_000) as usize];
         if now >= next_frame {
+            if cfg.adapts {
+                // What earlier frames left behind.
+                frame_len = match host.stream_unsent(VIDEO) {
+                    0 => (frame_len + frame_len / 20).min(cfg.frame_bytes),
+                    n if n > frame_len as u64 => (frame_len - frame_len / 4).max(2000),
+                    _ => frame_len,
+                };
+            }
+            let frame = &frame[..frame_len];
             if host.stream_unsent(VIDEO) < cfg.gate_bytes {
                 flight.sent(now, host.video_unacked(), frame.len() as u64);
-                host.write_video(&frame);
+                host.write_video(frame);
                 sec.offered += frame.len() as u64;
             }
             next_frame += cfg.frame_us;
@@ -418,6 +459,17 @@ pub fn run_video<C: Controller>(cfg: &VideoConfig, cc: impl Fn() -> C) -> (Vec<V
         }
         while up.front().is_some_and(|p: &(u64, Vec<u8>)| p.0 <= now) {
             host.recv(now, &mut up.pop_front().unwrap().1);
+        }
+        let echo = viewer.control_readable().to_vec();
+        if !echo.is_empty() {
+            viewer.consume_control(echo.len());
+            viewer.write_control(&echo);
+        }
+        while let Some(i) = host.control_readable().iter().position(|&b| b == b'\n') {
+            if let Some(t) = line_number(&host.control_readable()[..i], b'P') {
+                pings[(now / 1_000_000) as usize].push(now - t);
+            }
+            host.consume_control(i + 1);
         }
         let n = viewer.video_readable().len();
         viewer.consume_video(n);
@@ -444,7 +496,12 @@ pub fn run_video<C: Controller>(cfg: &VideoConfig, cc: impl Fn() -> C) -> (Vec<V
                 let (lo, hi) = phase.delay_us;
                 let mut at = now + lo + rng.next() % (hi - lo + 1);
                 if down_link {
-                    busy_until = busy_until.max(now) + n as u64 * 1_000_000 / cfg.link_bytes_s;
+                    let queued = busy_until.saturating_sub(now) * link_bytes_s / 1_000_000;
+                    if cfg.buffer_bytes.is_some_and(|b| queued + n as u64 > b) {
+                        sec.drops += 1;
+                        continue;
+                    }
+                    busy_until = busy_until.max(now) + n as u64 * 1_000_000 / link_bytes_s;
                     at = at.max(busy_until + lo);
                 }
                 at = at.max(q.back().map_or(0, |p| p.0));
@@ -464,6 +521,8 @@ pub fn run_video<C: Controller>(cfg: &VideoConfig, cc: impl Fn() -> C) -> (Vec<V
                 cwnd: host.rec.cc.window(),
             });
         }
+        while viewer.recv_datagram(&mut buf).is_some() {}
+        sec.audio_dropped += host.stats.datagrams_dropped_send - dropped;
         sec.max_unacked = sec.max_unacked.max(host.video_unacked());
         sec.min_cwnd = sec.min_cwnd.min(host.rec.cc.window());
         sec.srtt_us = host.rec.smoothed_rtt;
@@ -475,8 +534,14 @@ pub fn run_video<C: Controller>(cfg: &VideoConfig, cc: impl Fn() -> C) -> (Vec<V
         ]
         .into_iter()
         .flatten()
-        .fold(next_frame, u64::min);
+        .fold(next_frame.min(next_ping).min(next_audio), u64::min);
         now = next.max(now + 1);
+    }
+    for (s, p) in seconds.iter_mut().zip(&mut pings) {
+        p.sort_unstable();
+        if let Some(last) = p.len().checked_sub(1) {
+            (s.ping_median_us, s.ping_p95_us) = (p[last / 2], p[last * 95 / 100]);
+        }
     }
     (seconds, trip, host.rec.cc.describe())
 }
@@ -645,6 +710,7 @@ mod tests {
                         end_us: 12_000_000,
                         phases: &phases,
                         gate_bytes: 256 * 1024,
+                        ..Default::default()
                     },
                     || DeliveryRate::new(1452),
                 );
@@ -655,6 +721,143 @@ mod tests {
         }
         eprintln!("{runs} runs: unacked count stuck in {stuck}, watchdog trips in {trips}");
         assert_eq!((stuck, trips), (0, 0));
+    }
+
+    /// 27 frames a second for `end_s` seconds over round trips given as (from ms, low ms, high ms).
+    fn video(
+        link_bytes_s: u64,
+        frame_bytes: usize,
+        buffer_bytes: Option<u64>,
+        seed: u64,
+        end_s: u64,
+        adapts: bool,
+        rtts: &[(u64, u64, u64)],
+    ) -> (Vec<VideoSecond>, Option<Trip>) {
+        let phases: Vec<Phase> = rtts
+            .iter()
+            .map(|&(from, lo, hi)| Phase {
+                from_us: from * 1000,
+                delay_us: (lo * 500, hi * 500),
+            })
+            .collect();
+        let cfg = VideoConfig {
+            seed,
+            max_packet: 1452,
+            frame_bytes,
+            frame_us: 37_037,
+            link_bytes_s,
+            end_us: end_s * 1_000_000,
+            phases: &phases,
+            gate_bytes: 256 * 1024,
+            buffer_bytes,
+            adapts,
+            ping_us: 10_000,
+            ..Default::default()
+        };
+        let (seconds, trip, _) = run_video(&cfg, || DeliveryRate::new(1452));
+        (seconds, trip)
+    }
+
+    fn rate_of(s: &[VideoSecond]) -> u64 {
+        s.iter().map(|x| x.delivered).sum::<u64>() / s.len() as u64
+    }
+
+    /// A round trip that stays far over its minimum once shrank the window to four packets for good:
+    /// video fell to a tenth of its rate on a link with room for all of it.
+    #[test]
+    fn a_longer_round_trip_does_not_collapse_the_window() {
+        for link in [12_500_000, 1_500_000] {
+            for rtt in [10, 40, 95] {
+                for adapts in [false, true] {
+                    let (s, trip) = video(link, 39_000, None, 1, 26, adapts, &[(0, 1, 1), (3000, rtt, rtt)]);
+                    let got = rate_of(&s[20..]);
+                    // 1.05 MB/s offered; a source that backs off is slow to grow back at 95 ms.
+                    assert!(got > 850_000, "{link} B/s, {rtt} ms, adapts {adapts}: {got} B/s");
+                    // At 95 ms the window reacts no sooner than the watchdog.
+                    assert!(
+                        rtt == 95 || trip.is_none(),
+                        "{link} B/s, {rtt} ms, adapts {adapts}: {trip:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Wi-Fi's round trips: 2 ms at best and usually 5, as measured, and far worse.
+    #[test]
+    fn a_jittery_round_trip_does_not_collapse_the_window() {
+        let check = |lo: u64, hi: u64| {
+            for seed in 1..=10 {
+                for (frame, adapts, least) in [
+                    (39_000, false, 1_000_000),
+                    (39_000, true, 1_000_000),
+                    (250_000, false, 4_500_000),
+                ] {
+                    let rtts = [(0, 1, 1), (3000, lo, hi)];
+                    let (s, trip) = video(5_000_000, frame, None, seed, 36, adapts, &rtts);
+                    let got = rate_of(&s[26..]);
+                    assert!(got > least, "{lo}..{hi} ms, seed {seed}, adapts {adapts}: {got} B/s");
+                    assert!(hi == 60 || trip.is_none(), "{lo}..{hi} ms, seed {seed}: {trip:?}");
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            for (lo, hi) in [(2, 8), (3, 30), (5, 60)] {
+                s.spawn(move || check(lo, hi));
+            }
+        });
+    }
+
+    /// A full link's round trip is the window's own queue: twice the path's, no more, and small
+    /// enough for a switch to hold a burst.
+    #[test]
+    fn a_full_link_does_not_queue_more() {
+        // Link, frame and buffer bytes, round trip, and the most the median ping may be. With the
+        // minimum alone it is 1.7, 88 and 39.3 ms.
+        for (link, frame, buffer, rtt, most_us) in [
+            (5_000_000, 250_000, 32_000, 1, 2_000),
+            (50_000, 8_000, 32_000, 5, 95_000),
+            (5_000_000, 250_000, 200_000, 20, 40_000),
+        ] {
+            let (s, _) = video(link, frame, Some(buffer), 1, 30, false, &[(0, rtt, rtt)]);
+            let median = s[20..].iter().map(|x| x.ping_median_us).sum::<u64>() / 10;
+            assert!(median <= most_us, "{link} B/s, {rtt} ms: {median} µs");
+            assert_eq!(s[1..].iter().map(|x| x.drops).sum::<u64>(), 0, "{link} B/s, {rtt} ms");
+        }
+        let (s, _) = video(110_000_000, 1_000_000, Some(512_000), 1, 6, false, &[(0, 1, 1)]);
+        assert_eq!(s.iter().map(|x| x.drops).sum::<u64>(), 0);
+    }
+
+    /// Jitter over a full WAN link: rounds often average past twice the minimum, but the rate hasn't
+    /// fallen, so the window must not grow into the link's buffer.
+    #[test]
+    fn a_full_link_with_jitter_does_not_overflow() {
+        for (link, frame, buffer, lo, hi) in [
+            (5_000_000, 250_000, 200_000, 20, 30),
+            (375_000, 39_000, 64_000, 80, 110),
+        ] {
+            for seed in 1..=3 {
+                let (s, _) = video(link, frame, Some(buffer), seed, 60, false, &[(0, lo, hi)]);
+                let drops = s[5..].iter().map(|x| x.drops).sum::<u64>();
+                assert_eq!(drops, 0, "{link} B/s, {lo}..{hi} ms, seed {seed}");
+            }
+        }
+    }
+
+    /// A full link whose round trip went up and came back: its own queue hides the shorter path from
+    /// the window, until the window drains it to look.
+    #[test]
+    fn a_shorter_round_trip_is_found_again() {
+        let rtts = [(0, 1, 1), (3000, 40, 40), (6000, 1, 1)];
+        for buffer in [None, Some(100_000)] {
+            let (s, _) = video(5_000_000, 250_000, buffer, 1, 24, false, &rtts);
+            for x in &s[20..] {
+                assert!(
+                    x.ping_median_us < 5_000 && x.delivered > 4_500_000 && x.drops == 0,
+                    "{x:?}"
+                );
+            }
+        }
     }
 
     #[test]

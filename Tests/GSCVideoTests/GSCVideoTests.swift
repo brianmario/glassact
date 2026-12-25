@@ -1737,6 +1737,80 @@ struct GSCMetalEncoderAndLoopTests {
         }
     }
 
+    /// A frame that won't decode leaves one line for the Viewer's log saying why; the frames then
+    /// skipped until a sync frame leave none.
+    @Test(arguments: [false, true])
+    func aFailedFrameSaysWhyInTheLog(native: Bool) throws {
+        let width = 320, height = 192
+        let box = EngineCallbackBox()
+        let enc = GSCRegionEncoder(callbackQueue: box.queue)
+        try #require(box.queue.sync {
+            enc.start(width: width, height: height) { data, sync, config in
+                box.frames.append((data, sync, config))
+                box.delivered.signal()
+            }
+        })
+        for i in 0..<3 {
+            box.queue.sync {
+                Self.syntheticFrame(i, width: width, height: height).withUnsafeBytes {
+                    enc.encode(bgra: $0, forceSync: false, timeUS: UInt64(i + 1) * 16_667)
+                }
+            }
+            try #require(box.delivered.wait(timeout: .now() + 15) == .success)
+        }
+        box.queue.sync { enc.stop() }
+        let packets = box.queue.sync { box.frames }
+        let config = try #require(packets[0].config)
+
+        let queue = DispatchQueue(label: "test.gsc4.log.apply")
+        let viewer = ViewerEngine(
+            transport: InProcLink().b,
+            videoDecoders: ViewerVideoDecoders(caps: WireCaps.videoGSC4) { codec in
+                codec == VideoCodec.gsc4 ? GSCRegionDecoder(backend: native ? .metal : .cpu) : nil
+            }
+        )
+        let lines = Mutex<[String]>([])
+        let now = MonotonicClock.nowUS
+        func send(_ message: VideoMessage) {
+            queue.sync { viewer.handleVideo(Data(message.encoded()), nowUS: now) }
+        }
+        func waitFor(_ what: () -> Bool) {
+            let deadline = DispatchTime.now() + .seconds(5)
+            while DispatchTime.now() < deadline, !queue.sync(execute: what) { usleep(2_000) }
+        }
+        queue.sync {
+            if native { viewer.enableNativeVideo(on: queue) }
+            viewer.onVideoLog = { kind, fields in lines.withLock { $0.append("\(kind) \(fields)") } }
+            viewer.handleControl(Data(ControlMessage.hello(
+                ver: WireVersion.current, width: UInt16(width), height: UInt16(height),
+                tileSize: 64, pixfmt: PixelFormat.bgra8sRGB, caps: WireCaps.videoGSC4
+            ).encoded()), nowUS: now)
+            viewer.handleVideo(Data(VideoMessage.start(
+                region: 0, generation: 7, x: 0, y: 0, width: UInt16(width), height: UInt16(height),
+                codec: VideoCodec.gsc4, config: config).encoded()), nowUS: now)
+        }
+        func frame(_ data: [UInt8], seq: UInt32, sync: Bool) -> VideoMessage {
+            .frame(region: 0, generation: 7, seq: seq, sync: sync, captureUS: 1, claims: .all, data: data)
+        }
+        send(frame(packets[0].data, seq: 10, sync: true))
+        waitFor { viewer.stats.videoFramesApplied == 1 }
+        #expect(lines.withLock { $0 }.isEmpty)
+        let damaged = packets[1].data + [0]
+        send(frame(damaged, seq: 11, sync: false))
+        waitFor { viewer.stats.videoDecodeFailures == 1 }
+        send(frame(packets[2].data, seq: 12, sync: false))
+        #expect(queue.sync { viewer.stats.videoResyncDrops } == 1)
+        queue.sync { viewer.resetVideoStream() }
+
+        let got = lines.withLock { $0 }
+        try #require(got.count == 2)
+        let header = packets[1].data[4..<14].map { ($0 < 16 ? "0" : "") + String($0, radix: 16) }.joined()
+        #expect(got[0] == "video_failure region=0 generation=7 stamp=11 unlogged=0 "
+            + "reason=\"trailing bytes after rans stream\" sync=0 key_required=0 frames_since_key=0 "
+            + "bytes=\(damaged.count) header=\(header) metal=\(native ? 1 : 0)")
+        #expect(got[1] == "video_stream_reset decoding=0")
+    }
+
     @Test func compactSyncRecoveryAndNoteRefreshSyncProduceCompactBitExactFrames() throws {
         let width = 384, height = 256
         let box = EngineCallbackBox()

@@ -225,6 +225,9 @@ public final class ViewerController: @unchecked Sendable {
                 ?? "video off — lossless tiles"
             DispatchQueue.main.async { self?.onStatus(msg) }
         }
+        engine.onVideoLog = { kind, fields in
+            SessionLog.shared.write(kind, fields)
+        }
         engine.onHostDisplay = { [weak self] width, height in
             DispatchQueue.main.async { self?.hostDisplaySize = (width, height) }
         }

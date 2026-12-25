@@ -134,6 +134,7 @@ GGSCDecoder *ggsc_decoder_new_ex(
 );
 void ggsc_decoder_free(GGSCDecoder *dec);
 void ggsc_decoder_reset(GGSCDecoder *dec);
+size_t ggsc_copy_decoder_last_error(const GGSCDecoder *dec, char *dst, size_t dst_cap);
 int ggsc_decoder_is_metal(const GGSCDecoder *dec);
 
 int ggsc_decoder_decode_bgra(
