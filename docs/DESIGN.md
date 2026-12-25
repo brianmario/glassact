@@ -2708,7 +2708,15 @@ teardown stops output immediately.
   The OS schedules the actual callbacks. At connect time the Mac uses
   the destination screen's maximum rate and the iPad uses its window
   scene's screen. Unknown screens and headless viewers default to 60 Hz.
-- Each display-link tick can start one draw. The apply queue drains dirty
+- **One draw a refresh, as soon as there's something to draw.** Whatever is drawn
+  during a refresh reaches the glass together, so a frame that lands between
+  two display-link ticks draws at once (`ViewerEngine.onPresentNeeded`), without
+  waiting for the frame before it to be shown; holding it for the next tick costs a
+  whole refresh. A second frame in the same refresh does wait for the tick
+  (`drewSinceTick`): drawn at once, it would queue behind the first, and at a
+  steady frame rate the queue never drains. Display sync stays on: without it
+  the window server's refresh timing goes uneven and `presentedTime` no longer
+  names a refresh. Measure with `glassact-bench present`. The apply queue drains dirty
   tiles into a persistent canvas texture (`bgra8Unorm` for `pixfmt = 1`,
   `bgr10a2Unorm` for `pixfmt = 2`) and a byte per tile selecting its
   source. Adjacent CPU tiles in a row share an upload. A tile showing
@@ -2742,22 +2750,17 @@ teardown stops output immediately.
     `wantsExtendedDynamicRangeContent = true`, and
     `CAEDRMetadata.hdr10(displayInfo: nil, contentInfo: nil, opticalOutputScale: 203)`.
   The draw queue verifies the current grid generation, registers
-  `drawable.addPresentedHandler` to retire in-flight present slots (even when
-  `presentedTime == 0`) and record actual vsync presentation timestamps
+  `drawable.addPresentedHandler` to record actual vsync presentation timestamps
   for non-dropped drawables (`presentedTime > 0`, using a preallocated 8-slot
   `PresentTimestampRing` so overlapping presentations never copy-on-write
-  renderer timestamp buffers, and with `ViewerController.onConfigured`,
-  `ViewerEngine.onFirstPictureAvailable`, and an edge-triggered
-  `ViewerEngine.onPresentNeeded` dirty wakeup — armed only while a display link is
-  active and `!blitInFlight && drawablesPendingPresent == 0`, with `0` idle timers
-  or allocations per `INV-7`/`INV-10` — committing mid-VSync frames ahead of the next
-  display refresh without waiting for the next `CADisplayLink` tick), and schedules
+  renderer timestamp buffers), and schedules
   `command.present(drawable)` before `command.commit()` so Core Animation presents
   on the first eligible display refresh upon GPU completion. The single-flight gate prevents
   writes to the texture or mask while the GPU reads them, while
   `CanvasPresenter.pendingStepAfterBlit` (and immediate post-`reconfigure` drain on
   grid/color adoption) coalesces frames arriving during an in-flight blit and drains
-  the latest picture immediately on completion. Neither main nor the engine waits for
+  the latest picture immediately on completion. `onPresentNeeded` is edge-triggered, set only
+  while a display link is active, and costs no idle timers or allocations (`INV-7`/`INV-10`). Neither main nor the engine waits for
   a drawable or GPU completion.
 - The drawable matches the displayed pixel size up to 1:1. Downscaling
   averages four bilinear taps offset by ±¼ of the source footprint along

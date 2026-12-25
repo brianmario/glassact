@@ -96,7 +96,10 @@ public final class CanvasPresenter {
     private var pendingFirstPicture: SessionMilestones?
     private var pendingStepAfterBlit = false
     private var displayLinkActive = false
-    private var drawablesPendingPresent = 0
+    /// A picture went to the Metal layer since the last display link tick. Anything drawn during a
+    /// refresh reaches the glass together, so a second draw would only queue behind the first, and
+    /// at a steady frame rate that queue never drains. One draw a refresh, as soon as there's one.
+    private var drewSinceTick = false
     private var pendingEngineWake = false
     private let presentTimestamps = PresentTimestampRing()
 
@@ -134,11 +137,18 @@ public final class CanvasPresenter {
 
     private func stepFromEngineWake() {
         guard displayLinkActive else { return }
-        guard !blitInFlight, drawablesPendingPresent == 0 else {
+        guard !blitInFlight, !drewSinceTick else {
             pendingEngineWake = true
             return
         }
         _ = step()
+    }
+
+    /// The view's display link fired: a new refresh, so whatever waits can be drawn.
+    @discardableResult
+    func displayLinkTicked() -> Bool {
+        drewSinceTick = false
+        return step()
     }
 
     deinit {
@@ -178,7 +188,7 @@ public final class CanvasPresenter {
         metal?.layer.removeFromSuperlayer()
         metal = nil
         renderer = nil
-        drawablesPendingPresent = 0
+        drewSinceTick = false
         pendingEngineWake = false
     }
 
@@ -233,7 +243,7 @@ public final class CanvasPresenter {
         metal?.configure(colorMode: newColorMode)
         metal?.redraw = true
         pendingStepAfterBlit = false
-        drawablesPendingPresent = 0
+        drewSinceTick = false
         pendingEngineWake = false
         currentSurface = nil
         if notifyGrid { onGridChanged?(newGrid) }
@@ -303,14 +313,13 @@ public final class CanvasPresenter {
         drainPending()
     }
 
-    /// Starts the present held back by the one that just finished. The drawable can reach the
-    /// display before its GPU completion reaches main, so whichever comes last must pick up a
-    /// held engine wake: the engine doesn't wake again until its dirty tiles are drained.
+    /// Starts the present held back by the one that just finished. A held engine wake must be
+    /// picked up here or by the next tick: the engine doesn't wake again until its tiles are drained.
     private func drainPending() {
         if pendingStepAfterBlit {
             pendingStepAfterBlit = false
             _ = step()
-        } else if pendingEngineWake, displayLinkActive, !blitInFlight, drawablesPendingPresent == 0 {
+        } else if pendingEngineWake, displayLinkActive, !blitInFlight, !drewSinceTick {
             pendingEngineWake = false
             _ = step()
         }
@@ -318,20 +327,12 @@ public final class CanvasPresenter {
 
     private func stepMetal(_ target: MetalCanvasTarget, renderer: MetalCanvasRenderer) {
         blitInFlight = true
-        drawablesPendingPresent += 1
+        let drewBefore = drewSinceTick
+        drewSinceTick = true
         let gen = generation
-        var drawRetired = false
-        let retireDraw: @MainActor () -> Void = { [weak self] in
-            guard !drawRetired else { return }
-            drawRetired = true
-            guard let self, self.generation == gen else { return }
-            if self.drawablesPendingPresent > 0 {
-                self.drawablesPendingPresent -= 1
-            }
-            if self.pendingEngineWake, self.displayLinkActive, !self.blitInFlight, self.drawablesPendingPresent == 0 {
-                self.pendingEngineWake = false
-                _ = self.step()
-            }
+        let drewNothing: @MainActor () -> Void = { [weak self] in
+            guard !drewBefore, let self, self.generation == gen else { return }
+            self.drewSinceTick = false
         }
         let redraw = target.redraw
         target.redraw = false
@@ -343,12 +344,12 @@ public final class CanvasPresenter {
                 let resized = shouldCheckGrid && engine.grid != renderer.grid ? engine.grid : nil
                 let changedColor = engine.colorMode != renderer.colorMode ? engine.colorMode : nil
                 DispatchQueue.main.async {
-                    retireDraw()
+                    drewNothing()
                     self?.blitLanded(nil, resizedGrid: resized, changedColor: changedColor, generation: gen)
                 }
             case .failed:
                 DispatchQueue.main.async {
-                    retireDraw()
+                    drewNothing()
                     guard let self else { return }
                     self.releaseBlitAndDrainPending()
                     if self.generation == gen { self.fallBack() }
@@ -367,7 +368,6 @@ public final class CanvasPresenter {
                 let tsTicket = controller == nil ? nil : presentTimestamps.store(renderer.captureTimestampsUS)
                 target.draw(renderer, generation: gen, onPresented: { [weak self] presentedUS in
                     DispatchQueue.main.async {
-                        defer { retireDraw() }
                         guard let presentedUS, let self, self.generation == gen else {
                             if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
                             return
@@ -384,16 +384,16 @@ public final class CanvasPresenter {
                         case .completed:
                             self.releaseBlitAndDrainPending()
                         case .stale:
-                            retireDraw()
+                            drewNothing()
                             if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
                             self.releaseBlitAndDrainPending()
                         case .retry:
-                            retireDraw()
+                            drewNothing()
                             if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
                             if self.generation == gen { target.redraw = true }
                             self.releaseBlitAndDrainPending()
                         case .failed:
-                            retireDraw()
+                            drewNothing()
                             if let tsTicket { presentTimestamps.consume(tsTicket) { _ in } }
                             let hadPending = self.pendingStepAfterBlit
                             self.blitInFlight = false

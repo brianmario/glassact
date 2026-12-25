@@ -323,12 +323,16 @@ open class GlassActCanvasView: NSView {
     /// waiting on a real display link).
     @discardableResult
     public func stepPresent() -> Bool {
+        advanceForPresent()
+        return binding.presenter.step()
+    }
+
+    private func advanceForPresent() {
         if panning {
             advanceAutoPan()
             layoutContent()
             updateCursorLayer()
         }
-        return binding.presenter.step()
     }
 
     /// Releases any keys or mouse buttons currently held on the host.
@@ -467,7 +471,8 @@ open class GlassActCanvasView: NSView {
     // MARK: - Present
 
     @objc private func present() {
-        stepPresent()
+        advanceForPresent()
+        binding.presenter.displayLinkTicked()
     }
 
     private func advanceAutoPan() {

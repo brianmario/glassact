@@ -218,7 +218,7 @@ open class GlassActCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func present() {
-        stepPresent()
+        binding.presenter.displayLinkTicked()
     }
 
     // MARK: - Geometry

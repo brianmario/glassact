@@ -938,10 +938,10 @@ struct CanvasPresenterTests {
     #endif
 
     #if os(macOS)
-    @Test("A wake held back by a present in flight is not lost, with no display link tick to pick it up",
+    @Test("A frame draws as soon as it lands, once a refresh; a second waits for the next tick",
           .enabled(if: MetalCanvasRenderer.device != nil))
     @MainActor
-    func heldMetalWakeIsNotLost() async throws {
+    func metalDrawsOnceARefresh() async throws {
         let (hostPipe, viewerPipe) = makePipePair()
         let hostQueue = DispatchQueue(label: "test.metalwake.host")
         let session = ViewerSession(
@@ -952,9 +952,8 @@ struct CanvasPresenterTests {
         hostPipe.onControl = { data in
             hostQueue.async { host.handleControl(data, nowUS: MonotonicClock.nowUS) }
         }
-        // Active, but nothing calls step(): only the engine's wakes present.
-        let grid = TileGrid(width: 640, height: 384)
-        let presenter = CanvasPresenter(session: session, grid: grid)
+        // Active, with this test as its display link.
+        let presenter = CanvasPresenter(session: session, grid: TileGrid(width: 640, height: 384))
         let parent = CALayer()
         parent.frame = CGRect(x: 0, y: 0, width: 640, height: 384)
         presenter.attachMetal(to: parent)
@@ -964,24 +963,41 @@ struct CanvasPresenterTests {
         hostQueue.async { host.start(nowUS: MonotonicClock.nowUS) }
         #expect(await waitUntil(2.0) { hostQueue.sync { host.state == .running } })
 
-        for round in 0..<10 {
-            for i in 0..<12 {
-                let bgra = makeBGRA(width: 640, height: 384, seed: UInt8(round * 12 + i + 1))
-                hostQueue.async {
-                    let now = MonotonicClock.nowUS
-                    bgra.withUnsafeBytes {
-                        host.encodeTick(frame: $0, bytesPerRow: 640 * 4, dirtyRects: nil,
-                                        captureTimestampUS: now, nowUS: now)
-                    }
+        var seed: UInt8 = 0
+        @Sendable func version() -> UInt64 { session.queue.sync { session.engine.contentVersion } }
+        /// Sends a new picture and waits for the Viewer to have it.
+        func send() async {
+            seed += 1
+            let bgra = makeBGRA(width: 640, height: 384, seed: seed), before = version()
+            hostQueue.async {
+                let now = MonotonicClock.nowUS
+                bgra.withUnsafeBytes {
+                    host.encodeTick(frame: $0, bytesPerRow: 640 * 4, dirtyRects: nil,
+                                    captureTimestampUS: now, nowUS: now)
                 }
-                try await Task.sleep(for: .milliseconds(5))
             }
-            // Armed means tiles wait for a present that no one will start.
-            let drained = await waitUntilMain(3.0) {
+            #expect(await waitUntil(2.0) { version() > before })
+        }
+        /// Every applied tile has been taken for a draw.
+        func drawn() async -> Bool {
+            await waitUntilMain(3.0) {
                 !presenter.blitInFlight && !session.queue.sync { session.engine.presentWakeArmed }
             }
-            #expect(drained, "round \(round): a wake was lost")
-            guard drained else { break }
+        }
+        await send() // the first picture, whichever way it comes
+        presenter.displayLinkTicked()
+        #expect(await drawn())
+
+        for _ in 0..<5 {
+            presenter.displayLinkTicked() // nothing new: this refresh's draw is still to come
+            #expect(await drawn())
+            await send()
+            #expect(await drawn(), "a frame between ticks waited")
+            await send()
+            try await Task.sleep(for: .milliseconds(60)) // the first is long done
+            #expect(session.queue.sync { session.engine.presentWakeArmed }, "two draws in one refresh")
+            presenter.displayLinkTicked()
+            #expect(await drawn(), "the tick left a frame behind")
         }
         presenter.setDisplayLinkActive(false)
         session.stop()

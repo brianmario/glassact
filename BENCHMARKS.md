@@ -447,6 +447,8 @@ the numbers and the reasoning.
 | In-place scroll, ACK walk, xxh64 fast path | kept | viewer scroll CPU 3224 → 1922 ms | [entry](#review-pass-section-5-performance-2026-09-26) |
 | Viewer native VT planes and Metal compositor | kept | 5K movie, mean decode through completed offscreen render, HEVC 16.00 → 3.97 ms, AV1 15.61 → 3.79 ms | [entry](#native-video-and-metal-presentation-2026-12-12) |
 | Color Fidelity A (Display P3 8-bit default + opt-in 10-bit `RGB10A2` / HEVC Main10 P010 & PQ HDR/EDR) | kept | sRGB/P3 8-bit 0 % regression (5K `movie` Metal `3.957` vs `3.972 ms`, `typing-cc`/`scroll-win` identical bytes); 5K native P010 + Metal `4.220 ms` (10-bit SDR) / `4.367 ms` (HDR PQ→linear EDR); HEVC Main10 `pace` matches Main (`60.0 / 114.5 fps` 1080p, `46.0 fps` 5K); 10-bit lossless tiles without VP8L ~1.9–2.1× bytes on `scroll-win` (`SCROLL`/`CACHE` preserved), all 5K faulted goldens byte-exact | [entry](#color-fidelity-a-display-p3-10-bit-rgb10a2--hevc-main10-p010-and-pq-hdredr-2026-12-13) |
+| Viewer draws a frame the moment it lands, once a refresh | kept | capture → glass p50, three runs each: 60 fps 56.3 → 44.6 ms, 30 fps 60.2 → 36.2 ms | [entry](#viewer-one-draw-a-refresh-at-once-2026-12-25) |
+| Viewer layer without display sync | rejected | the Mac's vblank gaps went from 16.7 to 6–34 ms and `presentedTime` left the refresh grid, so its "11 ms" isn't the glass | [entry](#viewer-one-draw-a-refresh-at-once-2026-12-25) |
 | Present blit off the main thread | kept | Viewer main blocked 89–92 % → 0 % | [blit](#present-blit-off-the-main-thread-2026-09-27), [A/B](#live-ab-viewer-main-thread-same-machine-loopback-2026-09-27) |
 | Carry skipped captures' damage forward | kept | fixes tiles left stale until touched; bytes unchanged | [entry](#stale-tiles-damage-from-skipped-captures-is-carried-forward-2026-09-30) |
 | Hot-map churn keyed on hash changes, not "un-ACKed" | kept | 1 s RTT sessions converge; photos loop 14 → 9 regions | [entry](#high-rtt-convergence-hot-map-read-un-acked-as-churn-2026-08-10) |
@@ -490,6 +492,40 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Viewer: one draw a refresh, at once (2026-12-25)
+
+Apple M4 Pro, 5K display at 60 Hz, macOS 27.3, load 4–6. The Viewer's log had `blit_to_flip` at
+49 ms (3 refreshes) of 50–117 ms capture to glass, whatever the codec.
+
+**Why.** With display sync on, whatever is drawn during a refresh reaches the glass together: 33 ms
+later drawn right after a tick, 20 ms drawn 12 ms after it (ScreenCaptureKit's display times). Since
+2026-12-23 a frame could draw between ticks, but only with no drawable on its way to the glass. That
+trip takes 36–49 ms, so in motion nearly every frame waited for the next tick and lost a refresh.
+
+**Now** a frame draws as soon as it lands unless this refresh already has its draw; then the tick
+takes it. `glassact-bench present`, new here: the real canvas view in a window, capture to
+`presentedTime`, 3528×2142, a 512×256 patch changing, 5 ms jitter, 2 s a run, before and after
+alternating:
+
+| | p50, three runs | p95, three runs |
+|---|---|---|
+| 60 fps, before | 45.7 / 60.2 / 63.0 ms | 60.4 / 64.7 / 65.8 ms |
+| 60 fps, **after** | **43.0 / 49.2 / 41.5 ms** | **48.7 / 54.2 / 47.5 ms** |
+| 30 fps, before | 64.3 / 58.3 / 58.1 ms | 66.1 / 62.9 / 62.3 ms |
+| 30 fps, **after** | **42.4 / 41.4 / 24.8 ms** | **47.8 / 46.7 / 30.8 ms** |
+
+- As many frames shown as before, or more. The window server runs a refresh shorter or longer from
+  one run to the next for the same window (the 24.8), so compare alternating runs, never two single ones.
+- **Rejected: always drawing at once.** Two draws in one refresh start a queue that a steady 60 fps
+  never drains: arrival to display 26–33 ms against 20–33 with one a refresh.
+- **Rejected: display sync off.** It looked like 11 ms by `presentedTime` and 20 ms by
+  ScreenCaptureKit, but both came off the refresh grid, and CVDisplayLink's vblanks went from 16.7 ms
+  apart to 6–34 while it ran. A fixed 60 Hz panel can't do that: it's tearing or wrong clocks.
+- **Rejected:** presenting in a Core Animation transaction, or IOSurface layer contents: a refresh
+  later for a frame drawn between ticks. A third drawable: no gain.
+- A wake held back during a draw could also be lost until the next tick; fixed, with a test.
+- Not measured: an iPad, a 120 Hz display, full screen.
 
 ### HEVC: quality or latency (the 120 Hz hint cost 1.4–3 dB) (2026-12-25)
 

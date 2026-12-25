@@ -224,7 +224,7 @@ let package = Package(
             name: "glassact-bench",
             dependencies: ["GlassActWire", "GlassActCodec", "GlassActCore", "GlassActTransport", "GlassActShare",
                            "GlassActAV1", "AV1Core", "libaom", "GlassActLibaom", "GlassActHybridVideo", "GlassActAV1Decode",
-                           "GlassActGSCVideo", "GlassActGSCDecode", "GlassActSync"],
+                           "GlassActGSCVideo", "GlassActGSCDecode", "GlassActSession", "GlassActSync"],
             swiftSettings: strict
         ),
         // A Host with a synthetic screen, for developing a viewer (the iPad
