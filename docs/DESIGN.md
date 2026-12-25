@@ -1233,7 +1233,9 @@ first negotiated codec whose encoder starts; START carries its id.
   `ggsc_metal_encoder_encode_ext`) with a lazy `4 KiB` internal `bgra_in`
   placeholder (`112 B/px` working set, saving `59 MB` at 5K) and 2-slot `RansSlot`
   pipelining that overlaps frame $N$'s CPU `StripWorkerPool` rANS serialization
-  with frame $N+1$'s GPU compute command buffers (plus dynamic `pal_pool_cap`
+  with frame $N+1$'s GPU compute command buffers (a slot is reserved from before
+  its frame is prepared until that frame's rANS stage is over, so frame $N+2$
+  waits rather than overwrite a frame still queued; plus dynamic `pal_pool_cap`
   sizing and wrap-safe `bump_alloc_*` pool guards), and pools its `GGSCMetalEncoder`
   (`MetalEncoderSession::reset`, `< 10 µs`, zero allocations per `INV-7`) plus its
   3-slot page-aligned input ring across region dissolves and Rung 1 restarts at
@@ -2605,6 +2607,11 @@ the bitmap ACK. That covers records that were:
   alongside `videoDecodeFailures` so normal post-reset / post-stall resync
   skips remain distinguishable from genuine codec errors); a Host that saw the
   loss dissolves the region anyway.
+- **Every genuine failure is logged with its reason** (`ViewerEngine.onVideoLog`,
+  a `video_failure` line in the Viewer's log, at most ten a second): what the
+  decoder said, the frame's size and codec header, and how far it was from its
+  key frame. Frames skipped while resynchronizing aren't; a stream reset is
+  (`video_stream_reset`). Only `GSC4` gives a reason so far.
 - **Last resort:** a region still undecodable 2 s after its first failed
   frame fails the session, and the app reconnects. That leaves room for the
   first answer (a round trip plus a sync frame, which on a thin link can
@@ -2874,6 +2881,18 @@ Negotiation is additive (§12):
     when a concurrent stream write briefly consumes `cwnd`, while `revokeMedia()`
     discards any held `dg_out` datagrams immediately before the final control
     flush per INV-4).
+  - `DeliveryRate`'s window is 2 × the measured bandwidth × the path's minimum
+    round trip, and at least four packets. That can't hold the rate once the
+    round trip stays past twice its minimum (Wi-Fi's usual round trip is several
+    times its best): the window limits the rate, and the rate shrinks the next
+    window. So once 16 more window-limited rounds average past twice what the
+    window allows for than don't, it allows for the usual round trip instead, and
+    goes back unless the rate rises by a quarter within four rounds. It tries only
+    if the rate has fallen by a quarter or the window is at four packets, since a
+    link that is simply full has rounds as long; each miss doubles the wait, to
+    128 rounds, until the round trip grows by half again. A raised round trip
+    follows the usual one down, and after 10 s without a round near it that the
+    window didn't limit, two rounds at four packets drain the path to measure it.
   - Limits: 64 bidirectional streams (dynamically replenished via reliable
     `MAX_STREAMS_BIDI` frames as remotely-initiated streams close or reset,
     clearing finished receive slots via `gq_stream_ack_end`; `gq_video_abort_credits`
@@ -2958,7 +2977,14 @@ All connections:
   and given a `50 ms` `tailscaleIPv6DelaySeconds` head-start, advancing immediately
   if an earlier probe fails), and all losing
   in-flight probes and timers cancel immediately via
-  `SignInClient.sendCancellable` once a winner finishes; across
+  `SignInClient.sendCancellable` once a winner finishes. The first answer wins,
+  with one exception, because the order and timing of the probes can favour the
+  slower of a Host's LAN paths: its Wi-Fi address may come first in the list, or
+  the wired probe may be lost while the Host restarts (QUIC resends it only after
+  1 s). When the first answer is from a LAN address with a round trip over 2 ms,
+  every other LAN literal that hasn't answered is therefore probed, once more or
+  for the first time, for at most 60 ms, and the shortest round trip wins. Each
+  race writes one `dial_race` line to the Viewer's log. Across
   `ReconnectPolicy` attempts, fallback dials rotate across all known candidates, and
   `QUICServer.adoptSession` lets the *same* authenticated Viewer certificate
   supersede its own stale established session immediately so walk-out-the-door

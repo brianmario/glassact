@@ -16,6 +16,8 @@ private final class ManualClock: @unchecked Sendable {
         { seconds, work in self.add(ms: Int((seconds * 1000).rounded()), work) }
     }
 
+    var elapsedMS: Int { lock.withLock { nowMS } }
+
     func after(ms: Int, _ body: @escaping @Sendable () -> Void) {
         add(ms: ms, DispatchWorkItem(block: body))
     }
@@ -642,6 +644,186 @@ struct TailscaleDiscoverySessionTests {
                 "every launched probe must be cancelled when caller cancels race (launched=\(launched3), cancelled=\(cancelled3))")
         #expect(!launched3.contains("100.88.1.9"),
                 "pending Tailscale head-start timer must not fire after caller cancels race")
+    }
+
+    /// How one address behaves in `raceAgainstRestartingHost`: when it starts answering, how long
+    /// each probe takes, and the round trip it reports.
+    private struct FakePath {
+        var answersFromMS: Int
+        var probeMS: Int
+        var rttUS: UInt64
+    }
+
+    /// Races `paths`, in order, against a Host that is silent on each until `answersFromMS` (a probe
+    /// sent earlier is lost, as an Initial sent to a closed port is: QUIC resends it only after 1 s).
+    /// Returns the winner, when it was known, and every probe launched.
+    @MainActor private func raceAgainstRestartingHost(
+        _ paths: [(host: String, path: FakePath)]
+    ) async -> (winner: String?, atMS: Int?, launched: [String], cancelled: [String]) {
+        final class Log: @unchecked Sendable {
+            let lock = NSLock()
+            var launched: [String] = []
+            var cancelled: [String] = []
+        }
+        let log = Log()
+        let clock = ManualClock()
+        let table = Dictionary(uniqueKeysWithValues: paths.map { ($0.host, $0.path) })
+        var winner: String?
+        HostDialPlan.selectBestCandidate(
+            candidates: paths.map { .init(endpoint: HostEndpoint(host: $0.host, port: 4433), boundInterfaceIndex: 7) },
+            pinnedFingerprint: Self.fpStudio,
+            cancellableProbe: { ep, pin, _, _, done in
+                log.lock.withLock { log.launched.append(ep.host) }
+                if let path = table[ep.host], clock.elapsedMS >= path.answersFromMS {
+                    clock.after(ms: path.probeMS) {
+                        done(.init(response: SignInResponse(.approved), hostFingerprint: pin,
+                                   hostKeyMismatch: false, error: nil, rttUS: path.rttUS))
+                    }
+                }
+                return { log.lock.withLock { log.cancelled.append(ep.host) } }
+            },
+            schedule: clock.timer,
+            completion: { outcome in
+                if case let .selected(candidate) = outcome { winner = candidate.endpoint.host }
+            }
+        )
+        var atMS: Int?
+        for ms in 1...400 {
+            await clock.advance(ms: 1)
+            if winner != nil {
+                atMS = ms
+                break
+            }
+        }
+        await clock.advance(ms: 2_000)
+        return log.lock.withLock { (winner, atMS, log.launched, log.cancelled) }
+    }
+
+    @Test @MainActor func lanWinnerRechecksTheEarlierPathARestartingHostMissed() async {
+        // The Host starts listening 50 ms into the race: the wired probe (0 ms) is lost, and the
+        // Wi-Fi one (56 ms) is the first to be answered.
+        let race = await raceAgainstRestartingHost([
+            ("192.168.1.9", FakePath(answersFromMS: 50, probeMS: 20, rttUS: 1_500)),
+            ("192.168.1.44", FakePath(answersFromMS: .max, probeMS: 0, rttUS: 0)),
+            ("fd00::44", FakePath(answersFromMS: 50, probeMS: 30, rttUS: 5_600)),
+        ])
+        #expect(race.winner == "192.168.1.9", "the wired path must win once the Host answers on it")
+        // Wi-Fi answers at 100 ms (70 + 30); the wired recheck takes 20 ms more.
+        #expect(race.atMS == 120)
+        #expect(race.launched == ["192.168.1.9", "192.168.1.44", "fd00::44", "192.168.1.9", "192.168.1.44"])
+        #expect(race.cancelled == ["192.168.1.9", "192.168.1.44", "192.168.1.44"]
+            || race.cancelled == ["192.168.1.44", "192.168.1.9", "192.168.1.44"],
+            "both lost probes, then the recheck that never answered (cancelled \(race.cancelled))")
+    }
+
+    @Test @MainActor func lanRecheckIsBoundedAndKeepsAFasterFirstWinner() async {
+        // The earlier path is dead: the winner stands, 60 ms later.
+        let dead = await raceAgainstRestartingHost([
+            ("192.168.1.9", FakePath(answersFromMS: .max, probeMS: 0, rttUS: 0)),
+            ("fd00::44", FakePath(answersFromMS: 0, probeMS: 30, rttUS: 5_600)),
+        ])
+        #expect(dead.winner == "fd00::44")
+        #expect(dead.atMS == 125, "35 ms stagger + 30 ms probe + 60 ms recheck")
+
+        // The earlier path answers the recheck, but slower: the first winner stands.
+        let slower = await raceAgainstRestartingHost([
+            ("192.168.1.9", FakePath(answersFromMS: 20, probeMS: 10, rttUS: 9_000)),
+            ("fd00::44", FakePath(answersFromMS: 0, probeMS: 30, rttUS: 5_600)),
+        ])
+        #expect(slower.winner == "fd00::44")
+        #expect(slower.atMS == 75, "nothing left to wait for once the recheck answers")
+
+        // A winner that is already as fast as a wired LAN is taken at once.
+        let fast = await raceAgainstRestartingHost([
+            ("192.168.1.9", FakePath(answersFromMS: .max, probeMS: 0, rttUS: 0)),
+            ("fd00::44", FakePath(answersFromMS: 0, probeMS: 30, rttUS: 1_500)),
+        ])
+        #expect(fast.winner == "fd00::44")
+        #expect(fast.atMS == 65)
+        #expect(fast.launched == ["192.168.1.9", "fd00::44"])
+    }
+
+    @Test @MainActor func lanWinnerOverTwoMSIsComparedWithTheAddressesListedAfterIt() async {
+        // Both of the Host's addresses answer, and Wi-Fi is first in the list. It answers before the
+        // wired probe is launched (25 ms), or while that probe is in flight (45 ms).
+        for (wifiMS, doneMS) in [(25, 45), (45, 65)] {
+            let race = await raceAgainstRestartingHost([
+                ("192.168.1.5", FakePath(answersFromMS: 0, probeMS: wifiMS, rttUS: 5_600)),
+                ("192.168.1.9", FakePath(answersFromMS: 0, probeMS: 20, rttUS: 1_500)),
+            ])
+            #expect(race.winner == "192.168.1.9", "Wi-Fi answered first, at \(wifiMS) ms")
+            #expect(race.atMS == doneMS, "the wired probe starts when Wi-Fi answers, and takes 20 ms")
+        }
+
+        // The usual order costs nothing: a prompt wired answer is taken before Wi-Fi is probed.
+        let wiredFirst = await raceAgainstRestartingHost([
+            ("192.168.1.9", FakePath(answersFromMS: 0, probeMS: 20, rttUS: 1_500)),
+            ("192.168.1.5", FakePath(answersFromMS: 0, probeMS: 25, rttUS: 5_600)),
+        ])
+        #expect(wiredFirst.winner == "192.168.1.9")
+        #expect(wiredFirst.atMS == 20)
+        #expect(wiredFirst.launched == ["192.168.1.9"])
+
+        // A saved address that no longer answers holds a slower winner for 60 ms, no longer.
+        let stale = await raceAgainstRestartingHost([
+            ("192.168.1.5", FakePath(answersFromMS: 0, probeMS: 25, rttUS: 5_600)),
+            ("192.168.1.9", FakePath(answersFromMS: .max, probeMS: 0, rttUS: 0)),
+        ])
+        #expect(stale.winner == "192.168.1.5")
+        #expect(stale.atMS == 85)
+
+        // `.local` names aren't waited for: they resolve to an address already in the list, slowly.
+        let bonjour = await raceAgainstRestartingHost([
+            ("192.168.1.5", FakePath(answersFromMS: 0, probeMS: 25, rttUS: 5_600)),
+            ("studio.local", FakePath(answersFromMS: 0, probeMS: 40, rttUS: 1_500)),
+        ])
+        #expect(bonjour.winner == "192.168.1.5")
+        #expect(bonjour.atMS == 25)
+
+        // Nor does a Host reached by an internet name wait for its LAN addresses, or the reverse.
+        for hosts in [["host.example.com", "192.168.1.9"], ["192.168.1.9", "host.example.com"]] {
+            let away = await raceAgainstRestartingHost([
+                (hosts[0], FakePath(answersFromMS: 0, probeMS: 25, rttUS: 18_000)),
+                (hosts[1], FakePath(answersFromMS: .max, probeMS: 0, rttUS: 0)),
+            ])
+            #expect(away.winner == hosts[0])
+            #expect(away.atMS == 25)
+        }
+    }
+
+    @Test @MainActor func cancellingDuringTheLANRecheckDeliversNothing() async {
+        let clock = ManualClock()
+        var outcome: HostDialPlan.SelectOutcome?
+        final class Log: @unchecked Sendable {
+            let lock = NSLock()
+            var launched = 0
+            var cancelled = 0
+        }
+        let log = Log()
+        let cancelRace = HostDialPlan.selectBestCandidate(
+            candidates: ["192.168.1.9", "fd00::44"].map {
+                .init(endpoint: HostEndpoint(host: $0, port: 4433), boundInterfaceIndex: 7)
+            },
+            pinnedFingerprint: Self.fpStudio,
+            cancellableProbe: { ep, pin, _, _, done in
+                log.lock.withLock { log.launched += 1 }
+                if ep.host == "fd00::44" {
+                    clock.after(ms: 30) {
+                        done(.init(response: SignInResponse(.approved), hostFingerprint: pin,
+                                   hostKeyMismatch: false, error: nil, rttUS: 5_600))
+                    }
+                }
+                return { log.lock.withLock { log.cancelled += 1 } }
+            },
+            schedule: clock.timer,
+            completion: { outcome = $0 }
+        )
+        await clock.advance(ms: 80) // Wi-Fi answered at 65 ms; the recheck runs until 125 ms.
+        #expect(log.lock.withLock { log.launched } == 3)
+        cancelRace()
+        await clock.advance(ms: 1_000)
+        #expect(outcome == nil)
+        #expect(log.lock.withLock { log.cancelled } == 2, "the lost probe and its recheck")
     }
 
     @Test @MainActor func tailscaleIPv4OrdersAheadOfIPv6WithHeadStartAndSelfHealsLatchedIPv6() async {

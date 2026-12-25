@@ -453,6 +453,12 @@ public final class ViewerEngine: @unchecked Sendable {
     /// Fired on the engine queue when a video START lands (codec id) or the
     /// last region STOPs (nil) — status/log surface for the app.
     public var onVideoCodecChanged: ((UInt8?) -> Void)?
+    /// Fired on the engine queue with a line for the app's log when a frame fails to decode
+    /// (`video_failure`; not the frames then skipped until a sync frame) or the transport replaces
+    /// the video stream (`video_stream_reset`). At most ten failures a second.
+    public var onVideoLog: ((_ kind: String, _ fields: String) -> Void)?
+    private var lastVideoFailureLogUS: UInt64 = 0
+    private var videoFailuresUnlogged = 0
     /// The host's `HostNotice` changed (`HostNotice.none`: nothing to show).
     public var onHostNotice: ((UInt8) -> Void)?
     /// HOST_DISPLAY: the pixel size of the display the host shares (`WireCaps.hostDisplaySize`,
@@ -914,6 +920,7 @@ public final class ViewerEngine: @unchecked Sendable {
     /// or in place from a sync frame: frames of a live region that predict
     /// from ones lost with the old stream aren't shown (`awaitSyncAll`).
     public func resetVideoStream() {
+        onVideoLog?("video_stream_reset", "decoding=\(hasAnyPendingDecode ? 1 : 0)")
         videoDeframer = VideoDeframer()
         deferredVideoMessage = nil
         for i in 0..<pendingDecodes.count { pendingDecodes[i] = nil }
@@ -1008,7 +1015,8 @@ public final class ViewerEngine: @unchecked Sendable {
                                       overlay: overlay!, grid: grid, tileSeq: tileSeq, dirty: &dirty,
                                       overlaySeq: &overlaySeq, overlayOn: &overlayOn,
                                       overlayRegion: &overlayRegion)
-        recordVideo(result, region: region, generation: generation, captureUS: captureUS, nowUS: nowUS)
+        recordVideo(result, region: region, generation: generation, stamp: stamp, captureUS: captureUS,
+                    nowUS: nowUS)
     }
 
     private func finishNative(_ frame: NativeVideoFrame?, region: Int, generation: UInt32, stamp: UInt32,
@@ -1043,11 +1051,25 @@ public final class ViewerEngine: @unchecked Sendable {
             nativeCopied[region] = false
             nativeStamps[region] = stamp
         }
-        recordVideo(result, region: region, generation: generation, captureUS: captureUS, nowUS: nowUS)
+        recordVideo(result, region: region, generation: generation, stamp: stamp, captureUS: captureUS,
+                    nowUS: nowUS)
+    }
+
+    /// `why` is nil when the decoder doesn't say. `stamp` is the failed frame's `frame_seq`.
+    private func logVideoFailure(region: Int, generation: UInt32, stamp: UInt32, why: String?, nowUS: UInt64) {
+        guard let onVideoLog else { return }
+        guard lastVideoFailureLogUS == 0 || nowUS >= lastVideoFailureLogUS &+ 100_000 else {
+            videoFailuresUnlogged += 1
+            return
+        }
+        onVideoLog("video_failure", "region=\(region) generation=\(generation) stamp=\(stamp) "
+            + "unlogged=\(videoFailuresUnlogged) \(why ?? "reason=\"unknown\"")")
+        lastVideoFailureLogUS = max(nowUS, 1)
+        videoFailuresUnlogged = 0
     }
 
     private func recordVideo(_ result: VideoRegionTable.FrameResult, region: Int, generation: UInt32,
-                             captureUS: UInt64, nowUS: UInt64) {
+                             stamp: UInt32, captureUS: UInt64, nowUS: UInt64) {
         guard !result.dropped else {
             stats.videoDropped += 1
             return
@@ -1074,7 +1096,12 @@ public final class ViewerEngine: @unchecked Sendable {
         }
         if !result.decoded {
             stats.videoDecodeFailures += 1
-            if result.blockedByResync { stats.videoResyncDrops += 1 }
+            if result.blockedByResync {
+                stats.videoResyncDrops += 1
+            } else {
+                logVideoFailure(region: region, generation: generation, stamp: stamp,
+                                why: video.lastDecodeFailure(region: region), nowUS: nowUS)
+            }
             if result.stalled { stats.videoDecoderStalls += 1 }
             if result.undecodableTooLong {
                 // Last resort: the sync frames asked for below never got
@@ -1383,6 +1410,7 @@ public final class ViewerEngine: @unchecked Sendable {
                 // checkStalls abandoned the box, so its completion cannot run.
                 pendingDecodes[slot] = nil
                 stats.videoDecodeFailures += 1
+                onVideoLog?("video_failure", "region=\(slot) reason=\"stalled\"")
                 unblockedNative = true
             }
         }

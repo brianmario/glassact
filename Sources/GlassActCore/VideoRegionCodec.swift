@@ -170,6 +170,9 @@ public protocol VideoRegionDecoder: AnyObject {
     /// or `noErr` with no delivered image) rather than a normal bitstream or
     /// resync failure. Default: false.
     var lastDecodeStalled: Bool { get }
+    /// Why the most recent frame failed, as `key=value` fields for the Viewer's log. Built only
+    /// when a frame fails. Default: nil (the decoder doesn't say).
+    var lastDecodeFailure: String? { get }
     /// Watchdog poll called from `ViewerEngine.tick(nowUS:)` (§5) to catch
     /// decoders whose submitted frames have gone unanswered past their stall
     /// threshold even when no new frames arrive. Default: false.
@@ -185,6 +188,7 @@ public protocol VideoRegionDecoder: AnyObject {
 
 public extension VideoRegionDecoder {
     var lastDecodeStalled: Bool { false }
+    var lastDecodeFailure: String? { nil }
     func checkStall(nowUS: UInt64) -> Bool { false }
     func resetAfterStall() {}
     func setColorMode(_ mode: ColorMode) {}
