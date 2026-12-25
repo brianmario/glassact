@@ -346,6 +346,11 @@ struct VideoRegionTable {
         return false
     }
 
+    /// Why `region`'s decoder failed its last frame (nil: it doesn't say).
+    func lastDecodeFailure(region: Int) -> String? {
+        region < Self.slotCount ? slots[region].decoder?.lastDecodeFailure : nil
+    }
+
     /// STOP: tears the region down. False (ignored) unless (region,
     /// generation) is live.
     /// The region's live generation is `generation` (REVEAL's guard).
