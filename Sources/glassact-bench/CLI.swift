@@ -22,7 +22,6 @@ let allCommands: [Command] = [
     videoQualityCommand,
     videoCellsCommand,
     paceCommand,
-    presentCommand,
     audioCommand,
     xpcCommand,
 ]

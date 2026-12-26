@@ -1095,12 +1095,8 @@ public final class ViewerController: @unchecked Sendable {
         }
     }
 
-    /// `glassact-bench present`: each present's capture timestamps (the Host's clock) and when it reached the glass.
-    package var onPresentedCaptures: ((_ captureTimestampsUS: UnsafeBufferPointer<UInt64>, _ presentedUS: UInt64) -> Void)?
-
     package func recordGlassToGlass(captureTimestampsUS: UnsafeBufferPointer<UInt64>, presentedUS: UInt64) {
         guard !captureTimestampsUS.isEmpty else { return }
-        onPresentedCaptures?(captureTimestampsUS, presentedUS)
         guard let offset = hostClockOffsetUS else {
             fetchHostClockOffset()
             return
