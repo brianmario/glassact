@@ -389,6 +389,7 @@ the numbers and the reasoning.
 | 10-bit AV1 CPU/SIMD speedups (`perf/av1-10bit`, zero wire changes): `motion.rs` `pack8_u16` + ID-keyed `GOLDEN_FRAME` hash cache (`av1enc_motion_set_ids`), range-checked `i16x8` `inv_txfm2d_10` (`W10`), NEON/SSE4.1 `add_residual_sample`, NEON `dequant_i32_bd`, `I420_10Converter` SIMD4/10-band, and `x86_64` SSE4.1 `deblock` + `cdef` (`lf_sse.rs`, `sse.rs`) | kept (`Metal`-fused `RGB10A2 → I420_10 + proxy8` not built: `k_proxy8` is only ~0.3 ms GPU and CPU `I420_10Converter` is `0.637 ms` parallel without a 59 MB copy or GPU queue stall) | bit-identical streams (`srgb` `9c062d68376040f8`, `10bit` `269c6d569bb64ba3`, `hdr` `797219f90f5cd84e`); M4 Pro 5K `video`: `10bit` `av1seq` **47.2 → 51.7 fps** (`deciding them` **10.34 → 6.94 ms**, `OwnAV1` **12.24 → 11.07 ms**), `hdr` **61.6 → 63.8 fps** (`OwnAV1` **9.81 → 8.65 ms**), `srgb` **54.8 → 60.7 fps**; 5K `pace` 60 Hz `10bit` **48.0 → 51.0–53.3 fps** (`ticks late` **26 → 0**, `engine's tick` **8.23 → 5.56–6.12 ms**), `hdr` **43.3 → 55.3 fps** (`ticks late 0`); 5K `movie` 120 Hz `10bit` **52.0 → 60.7 fps** (matches 8-bit `60.7 fps`); 5K `I420_10Converter` fwd **0.755 → 0.637 ms** / inv **0.955 → 0.678 ms**; `x86_64` Rosetta 1080p postfilter `deblock` **4.0×** (`9.01 → 2.23 ms` 8b, `9.32 → 2.34 ms` 10b) and `cdef` **21.3–21.4×** (`117.4–117.9 → 5.50 ms`) | [entry](#10-bit-av1-cpussimd-speedups-motion-hash-cache-16-bit-itx-residual-i420_10-and-x86_64-sse41-postfilters-2026-12-14) |
 | 5K @ 120 Hz 2-region spatial tandem (`feat/5k-120fps-tandem`, `WireCaps.videoMultiRegion = 1 << 26`): top 22 tile rows VT HEVC + bottom 23 tile rows Glass Act Hybrid AV1, `VideoRegionEncoder.setTargetFrameRate` (`ExpectedFrameRate = 120` on VT + `minSuperblocks = 900` on Hybrid at `> 60 Hz`), 2-slot concurrent VT decode + single-pass Metal compositor, LAN-RTT cold-start gate | kept (horizontal 22/23 split; `GLASSACT_NO_TANDEM=1` opt-out; 60 Hz & 2 Mbit/s thin links unchanged) | M4 Pro 5K `pace` @ 120 Hz (idle load 1.7–2.4): `movie` sRGB solo `57.3` HEVC / `60.7` Hybrid → **`112.0` (180 f) / `118.7` fps (540 f, 4.5 s)** (`HEVC 119.1`, `Hybrid 118.7`, p50 `20.9 / 17.6 ms`, `1.42 ms` tick, 0 late); `movie` HDR10 solo `56.7 / 66.0` → **`109.3` (180 f) / `111.6` fps (540 f)** (`43.2 KB/f`); `video` HDR10 solo `54.0 / 54.7` → **`110.0` fps** (`70.8 KB/f`); warm back-to-back matrix (load 3.4–8.9): `movie` sRGB `49.3 / 61.3 → 91.3–98.2 fps`, HDR10 `51.3 / 60.7 → 94.0–98.4 fps`, `video` sRGB `50.7 / 51.3 → 95.3 fps` (−18 % B), `video` HDR10 `52.0 / 54.0 → 97.3 fps`; 5K `replay --capture-hz 120 --present-frames 120`: Host enc p50 **23.5 / 31.9 → 18.5 ms** (sRGB), **33.1 → 20.3 ms** (HDR10), 2-slot `native VT + Metal` **`4.310 ms`** sRGB (**4.05×** vs BGRA IOSurface `17.461 ms`, render `0.904 ms`) / **`4.561 ms`** HDR10 (**3.18×** vs `14.492 ms`), all faulted goldens byte-exact (`PSNR 43.50 dB`, `SSIM 0.9818`), 2 Mbit/s thin-link bit-identical to `--no-tandem` | [entry](#5k--120-hz-spatial-tandem-concurrent-vt-hevc--hybrid-av1-and-2-slot-metal-compositing-2026-12-14) |
 | HEVC `ExpectedFrameRate = 120` + `PrioritizeEncodingSpeedOverQuality` only under Prefer Smooth Motion (`setLatencyPriority`), off otherwise | kept (was: the rate alone for every 120 Hz Viewer) | M4 Pro full 5K 60 Hz p50 38 → 27 ms with both; the rate alone cost `scroll-win` 42.5 → 40.4 dB, `ide` 46.7 → 45.2 dB (+12 % bytes), `typing-cc` 42.9 → 39.8 dB (+35 %); `movie` unchanged | [entry](#hevc-quality-or-latency-the-120-hz-hint-cost-143-db-2026-12-25) |
+| Sharpening a picture at rest by encoding it again with fast HEVC (three repeats, or a forced key frame) | measured, not kept | repeats 33.30 → 33.38 dB (`video`), 29.20 → 29.54 dB (synthetic); a key frame 29.20 → 28.24 dB for 1,016 KB | [entry](#prefer-smooth-motion-gsc4-against-fast-hevc-encode-to-drawn-2026-12-26) |
 | VideoToolbox low-latency rate control for latency at 5K | rejected | full 5K `movie`: 31 fps, p50 50 ms against 40 fps, 34 ms with 2 waiting | [entry](#hevc-quality-or-latency-the-120-hz-hint-cost-143-db-2026-12-25) |
 | `VTHEVCRegionEncoder` CPU `vImage` BGRA→NV12 input & `kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality` at 120 Hz; vertical 50/50 split | measured, not kept | on 5K `movie` sRGB 540 f @ 120 Hz, `kVTCompressionPropertyKey_ExpectedFrameRate = 120` alone already lifted sustained HEVC from `93.3 → 119.1 fps` (`118.7` combined) with (wrongly: quality wasn't scored, see [HEVC: quality or latency](#hevc-quality-or-latency-the-120-hz-hint-cost-143-db-2026-12-25)) zero quality compromise, zero Intel CPU conversion cost, and zero color-matrix drift; `vt-nv12` matched `119.1 fps` without raising combined fps, and `PrioritizeEncodingSpeedOverQuality` shaved ~2.6 ms p50 at potential quality cost; vertical split gained +8 fps on bottom-heavy `video` sRGB (`103.3` vs `95.3`) but lost contiguous zero-copy `regionPixels` slices | [entry](#5k--120-hz-spatial-tandem-concurrent-vt-hevc--hybrid-av1-and-2-slot-metal-compositing-2026-12-14) |
 
@@ -490,6 +491,54 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Prefer Smooth Motion: `GSC4` against fast HEVC, encode to drawn (2026-12-26)
+
+Apple M4 Pro, macOS 27.3, Release `glassact-bench`, 5K 60 Hz, load 2.5–5.6 (its own runs included),
+WindowServer 10–26 % of the GPU. "Fast HEVC" is what Prefer Smooth Motion sets (next entry). The
+Viewer's decode and draw hadn't been compared by content before. Two rounds, the second in reverse
+order; each cell is round 1 / round 2, p50.
+
+| | `ide` | `scroll-win` | `movie` | `video` |
+|---|---|---|---|---|
+| `changed32` (`pace --timing`) | 0.2 % | 12 % | 98 % | 100 % |
+| **encode**, `GSC4` | 7.1 / 6.2 ms | 17.8 / 17.9 ms | 70.9 / 72.9 ms | 72.0 / 69.5 ms |
+| encode, fast HEVC | 36.4 / 35.0 ms | 34.2 / 33.1 ms | 32.0 / 31.6 ms | 29.8 / 27.1 ms |
+| frames a second, `GSC4` | 55 / 56 | 55 / 51 | 30 / 32 | 32 / 35 |
+| frames a second, fast HEVC | 58 / 58 | 58 / 58 | 58 / 58 | 58 / 57 |
+| **arrival to drawn**, a frame every 16.7 ms, `GSC4` | 4.0 / 7.5 ms | 7.6 / 9.7 ms | 75.9 / 93.2 ms | 206 / 347 ms |
+| the same, fast HEVC | 6.3 / 6.9 ms | 7.3 / 9.3 ms | 7.2 / 7.3 ms | 7.7 / 7.6 ms |
+| decode and draw back to back, `GSC4` | 2.7 / 2.5 ms | 4.5 / 4.0 ms | 18.5 / 19.6 ms | 19.6 / 19.8 ms |
+| the same, fast HEVC | 3.9 / 3.9 ms | 4.0 / 3.9 ms | 3.9 / 4.0 ms | 3.9 / 4.2 ms |
+
+`video` is `glassact-1795125212.scap` from frame 220; the others start at 300. The bench feeds every
+captured frame at 60 Hz, so `movie`, a 24 fps film, stands for 60 fps of dense motion.
+
+- **Light changes: `GSC4` is sooner. Dense motion: fast HEVC is.** Adding the p50s, `GSC4` leads by
+  28–32 ms on `ide` and 15–16 ms on `scroll-win`; fast HEVC leads by 50–54 ms on `movie` and 54–55 ms
+  on `video`, counting no wait at the Viewer.
+- **The size of the lead isn't settled.** These encode runs are 1.5 s long. Longer ones the day before
+  gave `GSC4` / fast HEVC 8.9 / 26.1, 17.6 / 26.2, 41.0 / 26.7 and 71.4 / 26.3 ms: the same winner on
+  every trace, but by 17–20, 8, 26–27 and 57 ms.
+- **The Viewer can't keep up with 60 fps of dense `GSC4`.** Its decoder takes 18–21 ms a frame (parse
+  3.1–3.7, GPU 14–16) and does one at a time per region, so 8–23 frames were waiting after 1.5 s. This
+  Host sends only 30–35 fps of it; the Viewer wasn't timed at that rate.
+- `scroll-win`'s arrival to drawn p95 is 38–46 ms with `GSC4` (up to 4 frames waiting), 8–11 ms with HEVC.
+- **Fast HEVC can't sharpen a picture at rest:** encoding it three more times took `video` from 33.30 to
+  33.38 dB and a synthetic picture from 29.20 to 29.54 dB; a forced key frame lost 1 dB (28.24) for
+  1,016 KB. Sharpening has to come from `GSC4` or the lossless tiles. Measured with `vquality` options
+  that aren't kept in the bench.
+
+**No product change.** `changed32` separates these four traces, but `photos` and `maps` weren't measured,
+and `photos` has decoded and drawn at p50 4.6–5.6 ms (entries below), so the share of the screen that
+changes may not be enough to choose the codec by.
+
+Reproduce, with `--skip 220` for `video` and 300 for the rest:
+`pace --trace <t> --skip <n> --codec gsc4 --frames 90 --pending 3 --timing` (`--codec hevc
+--latency-priority` for fast HEVC), and `replay --trace <t> --skip <n> --mode loop --video gsc4|vt
+--prefer-smoothness --frames 90 --present-frames 90 --present-every 16.667 --settle-s 1 --score-every 0
+--latency 1-2 --link-mbit 200 --link-buffer-ms 50`. `replay`'s `--skip` and `--present-every` (frames on a
+fixed clock, ready or not, as a live link delivers them) are new.
 
 ### HEVC: quality or latency (the 120 Hz hint cost 1.4–3 dB) (2026-12-25)
 
