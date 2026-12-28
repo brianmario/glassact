@@ -566,7 +566,8 @@ A geometry request alone never starts audio.
       if no key does. With ⌘ or ⌃ in a, b is ignored.
     - b < 0: a shortcut, −b its base character ("c" for ⌘C). a is kept. ⌘
       looks in the layout's Command table; ⌃ in the ordinary one, then the
-      Command one. With no key for it nothing is posted.
+      Command one. With no key for it nothing is posted, except that a digit
+      goes by position (French needs Shift for it, on the same key).
     - b = 0: x is posted as sent. Glass Act's own Viewers always send this.
     - An agent's key (§14) ignores b, so its audit log names the key pressed.
     - The down decides: its repeats, up and end-of-session release go to the

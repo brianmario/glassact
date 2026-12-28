@@ -19,7 +19,9 @@
 //     ordinary table takes the Command table's key: a layout without Latin
 //     letters (Russian) still has them there, and ⌃C must stay ⌃C.
 //     The flags are kept as sent. No key: nothing is posted, as the key at the
-//     US position would be some other shortcut.
+//     US position would be some other shortcut. A digit is the exception: a
+//     layout that needs Shift for it (French) has it on the same key, so ⌥1
+//     posts by position.
 // Only the magnitude of `b` is the character; a magnitude that is not a
 // Unicode scalar (a surrogate, above U+10FFFF) is treated as `b` = 0.
 //
@@ -131,7 +133,10 @@ public struct LayoutKeyTable: Sendable {
         } else {
             plain[text]
         }
-        guard let code else { return .nothing }
+        guard let code else {
+            // A digit that needs Shift (French): its key is the one at the US position.
+            return (48...57).contains(scalar.value) ? .positional : .nothing
+        }
         return .key(code: code, flags: a)
     }
 

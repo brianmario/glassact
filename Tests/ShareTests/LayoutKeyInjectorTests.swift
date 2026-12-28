@@ -320,6 +320,20 @@ import XPC
         #expect(!injector.hasHeldInput)
     }
 
+    /// ⌥1 and ⌘1 on French, where a digit needs Shift, press the 1 key.
+    @Test func digitChordsOnFrenchPressTheDigitKey() throws {
+        for flags in [Self.option, Self.command] {
+            let (sink, box, injector) = make()
+            box.table = try Self.table("com.apple.keylayout.French")
+            key(injector, down: true, x: 18, a: flags, b: -49)
+            key(injector, down: false, x: 18, a: flags, b: -49)
+            #expect(sink.events == [
+                .key(code: 18, down: true, repeated: false, rawFlags: flags, held: [18]),
+                .key(code: 18, down: false, repeated: false, rawFlags: flags, held: []),
+            ])
+        }
+    }
+
     /// A lost modifier-up is still healed by a key that carries a character, and
     /// the end-of-session release still lifts keys before modifiers.
     @Test func staleModifierHealsAndReleaseOrderHolds() throws {

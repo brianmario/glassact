@@ -82,6 +82,8 @@ import Testing
         Row(layout: us, b: Int32(("é" as Unicode.Scalar).value), a: 0, expect: .unicode),
         // Nothing and positional.
         Row(layout: us, b: -Int32(("é" as Unicode.Scalar).value), a: command, expect: .nothing),
+        // French digits need Shift: ⌥1 goes by position, not lost.
+        Row(layout: french, b: -Int32(("1" as Unicode.Scalar).value), a: option, expect: .positional),
         Row(layout: us, b: 0, a: 0, expect: .positional),
         Row(layout: us, b: 0xD800, a: 0, expect: .positional),
         Row(layout: us, b: -0xD800, a: command, expect: .positional),
