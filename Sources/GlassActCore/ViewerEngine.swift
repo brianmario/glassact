@@ -146,7 +146,7 @@ public final class ViewerEngine: @unchecked Sendable {
     /// re-armed on `drainDirtyTiles(into:)`. Nil on headless engines (`0` idle cost, `INV-7`/`INV-10`).
     package var onPresentNeeded: (@Sendable () -> Void)?
     package var onPresentNeededOwner: ObjectIdentifier?
-    private var presentWakeArmed = false
+    package private(set) var presentWakeArmed = false
 
     /// Playback is opt-in. Headless engines have no device or audio offer.
     package var audioCapabilities: UInt32 = 0

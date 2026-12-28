@@ -936,4 +936,56 @@ struct CanvasPresenterTests {
         _ = session.waitUntilClosed(timeout: 2.0)
     }
     #endif
+
+    #if os(macOS)
+    @Test("A wake held back by a present in flight is not lost, with no display link tick to pick it up",
+          .enabled(if: MetalCanvasRenderer.device != nil))
+    @MainActor
+    func heldMetalWakeIsNotLost() async throws {
+        let (hostPipe, viewerPipe) = makePipePair()
+        let hostQueue = DispatchQueue(label: "test.metalwake.host")
+        let session = ViewerSession(
+            transport: viewerPipe, deliversOnQueue: false, target: "pipe-metal-wake",
+            options: .init(cursorMetadata: true, video: false, deviceName: "MetalWake")
+        )
+        let host = HostEngine(width: 640, height: 384, transport: hostPipe)
+        hostPipe.onControl = { data in
+            hostQueue.async { host.handleControl(data, nowUS: MonotonicClock.nowUS) }
+        }
+        // Active, but nothing calls step(): only the engine's wakes present.
+        let grid = TileGrid(width: 640, height: 384)
+        let presenter = CanvasPresenter(session: session, grid: grid)
+        let parent = CALayer()
+        parent.frame = CGRect(x: 0, y: 0, width: 640, height: 384)
+        presenter.attachMetal(to: parent)
+        presenter.layoutMetal(in: parent, scale: 1)
+        presenter.setDisplayLinkActive(true)
+        session.start()
+        hostQueue.async { host.start(nowUS: MonotonicClock.nowUS) }
+        #expect(await waitUntil(2.0) { hostQueue.sync { host.state == .running } })
+
+        for round in 0..<10 {
+            for i in 0..<12 {
+                let bgra = makeBGRA(width: 640, height: 384, seed: UInt8(round * 12 + i + 1))
+                hostQueue.async {
+                    let now = MonotonicClock.nowUS
+                    bgra.withUnsafeBytes {
+                        host.encodeTick(frame: $0, bytesPerRow: 640 * 4, dirtyRects: nil,
+                                        captureTimestampUS: now, nowUS: now)
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            // Armed means tiles wait for a present that no one will start.
+            let drained = await waitUntilMain(3.0) {
+                !presenter.blitInFlight && !session.queue.sync { session.engine.presentWakeArmed }
+            }
+            #expect(drained, "round \(round): a wake was lost")
+            guard drained else { break }
+        }
+        presenter.setDisplayLinkActive(false)
+        session.stop()
+        _ = session.waitUntilClosed(timeout: 2.0)
+    }
+    #endif
 }

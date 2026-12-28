@@ -300,8 +300,18 @@ public final class CanvasPresenter {
 
     private func releaseBlitAndDrainPending() {
         blitInFlight = false
+        drainPending()
+    }
+
+    /// Starts the present held back by the one that just finished. The drawable can reach the
+    /// display before its GPU completion reaches main, so whichever comes last must pick up a
+    /// held engine wake: the engine doesn't wake again until its dirty tiles are drained.
+    private func drainPending() {
         if pendingStepAfterBlit {
             pendingStepAfterBlit = false
+            _ = step()
+        } else if pendingEngineWake, displayLinkActive, !blitInFlight, drawablesPendingPresent == 0 {
+            pendingEngineWake = false
             _ = step()
         }
     }
@@ -441,10 +451,7 @@ public final class CanvasPresenter {
                           timestamps: frame.captureTimestampsUS,
                           videoCaptureUS: frame.latestVideoCaptureUS)
         }
-        if pendingStepAfterBlit {
-            pendingStepAfterBlit = false
-            _ = step()
-        }
+        drainPending()
     }
 
     private func recordPresent(
