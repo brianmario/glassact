@@ -8,7 +8,7 @@ import GlassActWire
 
 /// Flags that only mean something in `--mode loop`.
 private let loopOnlyFlags = ["drop", "dup", "reorder", "latency", "seed", "video", "golden", "av1-vbr", "av1-target-pct", "no-fresh-queue", "no-link-reports", "av1-qmax", "max-qp", "settle-s", "min-encoder-cap", "prefer-sharpness", "prefer-smoothness", "no-codec-upgrade",
-                             "link-mbit", "link-kbit", "link-buffer-ms", "hybrid-q", "gsc-q", "gsc-effort", "hybrid-colour", "hybrid-key-ms", "hybrid-key-link-ms", "hybrid-min-qindex", "hybrid-fast-cdef", "no-key-complexity", "frames", "score-every", "present-frames",
+                             "link-mbit", "link-kbit", "link-buffer-ms", "hybrid-q", "gsc-q", "gsc-effort", "hybrid-colour", "hybrid-key-ms", "hybrid-key-link-ms", "hybrid-min-qindex", "hybrid-fast-cdef", "no-key-complexity", "frames", "skip", "score-every", "present-frames", "present-every",
                              "fault-decode", "fault-reset", "fault-dissolve", "fault-stall", "no-stall-restart", "check-pictures",
                              "no-check-pictures", "fault-reset-untold", "decoder", "chroma", "score-rgb-every",
                              "power-save", "power-save-idle-ms", "pause-at", "pause-s", "repeat", "capture-hz", "no-tandem", "no-perceptual-settle", "no-persistent-gsc4"]
@@ -43,7 +43,8 @@ let replayCommand = Command(
         .int("hybrid-min-qindex", "<n>", 1...255, "loop experiment, --video hybrid: the rate controller's qindex floor (default the controller's)"),
         .bool("hybrid-fast-cdef", "loop experiment, --video hybrid: the encoder's fast (mostly-new) pictures keep CDEF (AV1HybridEncoder.NewPictureEffort.cdef)"),
         .bool("no-key-complexity", "loop experiment, --video hybrid: disable the per-picture key-frame complexity prior"),
-        .int("frames", "<n>", 1...1_000_000, "loop: feed only the trace's first n frames"),
+        .int("frames", "<n>", 1...1_000_000, "loop: feed only the trace's first n frames (after --skip)"),
+        .int("skip", "<n>", 0...100_000, "loop: trace frames to skip first, on every --repeat pass (default 0)"),
         .choice("capture-hz", ["60", "120"], "loop: retime the same input frames at a fixed Hz and negotiate that capture rate (default recorded timestamps)"),
         .string("fault-decode", "<n,…>", "loop, real codecs: the Viewer's nth frames (from 1, over the session) reach its decoder corrupted, which fails and is rebuilt (deterministic)"),
         .string("fault-reset", "<n,…>", "loop, real codecs: the video stream fails once the Host has sent n frames (what's in flight is lost; the Viewer hears at once, the Host 20 ms later)"),
@@ -55,6 +56,7 @@ let replayCommand = Command(
         .bool("check-pictures", "loop, --video hybrid: check every frame the Viewer shows against the encoder's reconstruction (on with any --fault-*)"),
         .choice("decoder", ["vt", "aom", "own", "metal", "cpu"], "loop: Viewer decoder — for --video hybrid: vt (VideoToolbox), aom (libaom), or own (GlassActAV1Decode); for --video gsc4/gsc4-hybrid-hevc: metal (default on Apple7+ GPU) or cpu"),
         .int("present-frames", "<n>", 3...240, "compare IOSurface and Metal on the first n delivered VT frames in loop mode"),
+        .string("present-every", "<ms>", "with --present-frames: Metal only, back to back and then a frame every ms, as a live link delivers them (shows frames queueing for the decoder)"),
         .int("score-every", "<n>", 0...1000, "loop, real codecs: score every nth submitted video frame's decoded picture (PSNR, SSIM; default 4; 0: none)"),
         .string("chroma", "<420|444>", "loop, --video hybrid: the stream's chroma, 420 (default) or 444 (the High profile, BT.709 full range; --decoder own, the default then: VideoToolbox decodes no 4:4:4)"),
         .int("score-rgb-every", "<n>", 1...10_000, "loop, real codecs: also score every nth submitted frame as shown, in colour: RGB PSNR, and SSIMULACRA2 (the ssimulacra2 binary on PATH, after the run; its PNGs in $TMPDIR)"),

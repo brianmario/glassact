@@ -506,6 +506,12 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     link.a.onControl = { data in timed(&timings.hostControl) { host.handleControl(data, nowUS: link.nowUS) } }
     link.b.onControl = { data in timed(&timings.viewerControl) { viewer.handleControl(data, nowUS: link.nowUS) } }
     link.b.onDatagram = { data in timed(&timings.viewerDatagram) { viewer.handleDatagram(data, nowUS: link.nowUS) } }
+    let presentEveryMS = opts.string("present-every").flatMap(Double.init)
+    if opts.has("present-every") {
+        guard opts.has("present-frames"), let presentEveryMS, presentEveryMS > 0 else {
+            throw BenchError("--present-every needs --present-frames and a number of ms")
+        }
+    }
     if opts.has("present-frames") {
         let gscPresent = (videoMode == "gsc4" || videoMode == "gsc4-hybrid-hevc")
             && (!colorMode.is10Bit
@@ -804,11 +810,20 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     var passesLeft = opts.int("repeat", 1) - 1
     var passBaseTS: UInt64?, passOffsetUS: UInt64 = 0, lastTraceUS: UInt64 = 0
     var passStartFrame = 0
+    // --skip n: each pass starts at the trace's frame n, fully scanned.
+    let skip = opts.int("skip", 0)
+    func skipFrames(_ reader: ScapReader) throws {
+        for _ in 0..<skip {
+            guard try reader.skimFrame() != nil else { throw BenchError("--skip past the trace's end") }
+        }
+    }
+    try skipFrames(reader)
     while frames < frameLimit {
         guard var meta = try reader.readFrame(rects: &rects, into: frameBuf) else {
             guard passesLeft > 0 else { break }
             passesLeft -= 1
             reader = try openTrace(traceName)
+            try skipFrames(reader)
             passBaseTS = nil
             passStartFrame = frames
             passOffsetUS = lastTraceUS + 50_000
@@ -823,7 +838,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         let elapsedUS = captureHz.map { UInt64(frames - passStartFrame) * 1_000_000 / $0 } ?? (meta.timestampUS &- passBase)
         meta.timestampUS = base + passOffsetUS + elapsedUS
         lastTraceUS = meta.timestampUS - base
-        if firstOfPass && passOffsetUS > 0 { rects.removeAll() }
+        if firstOfPass && (passOffsetUS > 0 || skip > 0) { rects.removeAll() }
         if let at = pauseAtUS, meta.timestampUS &- base >= at {
             pauseAtUS = nil
             driveStill(since: lastFeedUS, untilUS: replayStartUS + at)
@@ -1080,7 +1095,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
         print(score.summary(videoBytes: host.stats.videoBytesSent))
         if score.rgbEvery > 0 { print(score.rgbSummary()) }
         print(score.decodeTimeSummary)
-        try presentation?.measure(width: width, height: height, colorMode: colorMode)
+        try presentation?.measure(width: width, height: height, colorMode: colorMode, everyMS: presentEveryMS)
         if !ownDecoders.isEmpty {
             let st = ownDecoders.map(\.stats)
             func sum(_ f: (OwnAV1RegionDecoder.Stats) -> UInt64) -> Double { Double(st.map(f).reduce(0, +)) / 1e6 }
