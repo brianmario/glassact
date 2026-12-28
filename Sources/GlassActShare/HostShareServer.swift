@@ -1551,7 +1551,8 @@ public final class HostShareServer: @unchecked Sendable {
         let scope = captureScope.snapshot()
         let scale = scope.mappingScale()
         inputInjector.inject(
-            kind: kind, canvasX: canvasX, canvasY: canvasY, a: a, b: b,
+            kind: kind, canvasX: canvasX, canvasY: canvasY, a: a,
+            b: HostInputInjector.admittedB(kind: kind, b: b, agentInput: agentInput),
             scope: scope, mappingScale: scale,
             onFirstInject: { [weak self] firstKind in
                 self?.emitStatus("remote input active (first event kind \(firstKind))")

@@ -260,6 +260,21 @@ import XPC
         #expect(HostInputInjector.auditKey(code: 8, flags: Int(Self.option)) == "key 8 flags 80000")
     }
 
+    /// An agent's key ignores its character, so the key the audit log names is
+    /// the key pressed: ⌘ on US C with "q" as its character is ⌘C, not ⌘Q.
+    @Test func agentKeysPostByPosition() throws {
+        #expect(HostInputInjector.admittedB(kind: 5, b: -113, agentInput: true) == 0)
+        #expect(HostInputInjector.admittedB(kind: 6, b: -113, agentInput: true) == 0)
+        #expect(HostInputInjector.admittedB(kind: 5, b: -113, agentInput: false) == -113)
+        #expect(HostInputInjector.admittedB(kind: 2, b: 1, agentInput: true) == 1)
+        #expect(HostInputInjector.admittedB(kind: 7, b: -40, agentInput: true) == -40)
+        let (sink, box, injector) = make()
+        box.table = try Self.table("com.apple.keylayout.US")
+        let b = HostInputInjector.admittedB(kind: 5, b: -113, agentInput: true)
+        key(injector, down: true, x: 8, a: Self.command, b: Int32(b))
+        #expect(sink.events == [.key(code: 8, down: true, repeated: false, rawFlags: Self.command, held: [8])])
+    }
+
     /// No table yet (before the first layout read) or a `.positional` answer:
     /// the incoming key is posted.
     @Test func noTableOrPositionalPostsTheIncomingKey() throws {

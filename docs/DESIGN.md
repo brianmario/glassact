@@ -568,6 +568,7 @@ A geometry request alone never starts audio.
       looks in the layout's Command table; ⌃ in the ordinary one, then the
       Command one. With no key for it nothing is posted.
     - b = 0: x is posted as sent. Glass Act's own Viewers always send this.
+    - An agent's key (§14) ignores b, so its audit log names the key pressed.
     - The down decides: its repeats, up and end-of-session release go to the
       key it chose, even if the layout changes meanwhile.
     - Older hosts ignore b, so x and a always carry the US key too. b needs no

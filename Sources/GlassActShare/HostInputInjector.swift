@@ -473,6 +473,13 @@ public final class HostInputInjector: @unchecked Sendable {
         }
     }
 
+    /// INPUT's `b` as the injector may use it. An agent's keys post by position
+    /// (`b` = 0): the audit log records the key code sent (§14), so that has to
+    /// be the key pressed. Other kinds keep `b` (a button, a scroll's dy).
+    public static func admittedB(kind: Int, b: Int, agentInput: Bool) -> Int {
+        agentInput && (kind == 5 || kind == 6) ? 0 : b
+    }
+
     /// A key-down for the audit log: shortcuts (⌘, ⌃ or ⌥ held) by key code;
     /// anything else typed is only counted, since the codes in order spell out
     /// what was typed, which may be a password (§14).
