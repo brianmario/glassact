@@ -329,7 +329,8 @@ public final class HostInputInjector: @unchecked Sendable {
         if let open = resolvedPresses[incoming] {
             press = open
         } else {
-            guard down, b != 0, !repeated else { return false }
+            // (a modifier key types nothing: a character on one is ignored)
+            guard down, b != 0, !repeated, !(54...63).contains(incoming) else { return false }
             switch layoutTable()?.resolve(b: Int32(truncatingIfNeeded: b), flags: rawFlags) ?? .positional {
             case .positional:
                 return false

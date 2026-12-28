@@ -334,6 +334,19 @@ import XPC
         }
     }
 
+    /// A character on a modifier key is ignored: ⌘ goes down and up as ⌘.
+    @Test func modifierKeysIgnoreACharacter() throws {
+        let (sink, box, injector) = make()
+        box.table = try Self.table("com.apple.keylayout.US")
+        key(injector, down: true, x: 55, a: Self.command, b: -113)
+        key(injector, down: false, x: 55, a: 0, b: -113)
+        #expect(injector.resolvedPresses.isEmpty)
+        #expect(sink.events == [
+            .key(code: 55, down: true, repeated: false, rawFlags: Self.command, held: [55]),
+            .key(code: 55, down: false, repeated: false, rawFlags: 0, held: []),
+        ])
+    }
+
     /// A lost modifier-up is still healed by a key that carries a character, and
     /// the end-of-session release still lifts keys before modifiers.
     @Test func staleModifierHealsAndReleaseOrderHolds() throws {
