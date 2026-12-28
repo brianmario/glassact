@@ -1,6 +1,7 @@
 // Finds the key that types a character on a Mac keyboard layout (§3.8), so a
 // viewer's typing arrives as typed whatever layout the Mac uses.
-// From Duo Desktop's Host (github.com/Stratechery/duo-desktop).
+// From Duo Desktop's Host (github.com/Stratechery/duo-desktop), MIT,
+// Copyright (c) 2026 Ben Thompson: see ThirdParty/THIRD_PARTY.md.
 //
 // The viewer sends a US key position in INPUT's `x` and may also say which
 // character it means in `b` (signed 32-bit):
