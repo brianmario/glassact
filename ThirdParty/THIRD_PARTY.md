@@ -115,6 +115,19 @@ the exception to the default no-dependencies posture.
 - **Update procedure:** none while it's a fork in progress. Record here
   which upstream commit a change was taken from.
 
+## Duo Desktop's keyboard layout lookup (`Sources/GlassActShare/LayoutKeyResolver.swift`, `LiveKeyboardLayout.swift`)
+
+- **Upstream:** https://github.com/Stratechery/duo-desktop, commit `b41e329`
+  (2026-12-18), `patches/host-any-layout-keys-v26.12.7.patch`. An iPhone
+  viewer that builds a patched Glass Act Host; this code began there.
+- **License:** MIT, Copyright (c) 2026 Ben Thompson; its text is in
+  `Apps/Shared/Acknowledgements.txt`.
+- **Scope used:** the two files, their part of `HostInputInjector.swift` and
+  their tests. No dependency: the code is ours to change from here.
+- **Changes:** merged with the Host's stuck-key handling; ⌃ falls back to the
+  Command table on layouts without Latin letters; digits fall back to their
+  position; agents' keys and modifier keys ignore the character.
+
 ## Retired dependencies
 
 - **libwebp v1.6.0 (`ThirdParty/libwebp`, removed 2026-12-05):** replaced

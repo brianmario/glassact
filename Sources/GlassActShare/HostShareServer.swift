@@ -575,6 +575,9 @@ public final class HostShareServer: @unchecked Sendable {
         if options.capabilities.contains(.singleWindow) { _ = windowController }
         if options.capabilities.contains(.textFocus) { _ = textFocusWatch }
         if options.capabilities.contains(.remoteUnlock) { _ = remoteUnlock }
+        // The Mac's keyboard layout, for keys that carry a character (§3.8): read
+        // here, on the main thread, and again on input source changes.
+        if options.capabilities.contains(.input) { LiveKeyboardLayout.shared.start() }
         guard !isListening else { return }
         if options.requireScreenRecordingPreflight, !CGPreflightScreenCaptureAccess() {
             emitStatus("needs Screen Recording — grant Glass Act in System Settings › Privacy, then reopen")
@@ -1548,7 +1551,8 @@ public final class HostShareServer: @unchecked Sendable {
         let scope = captureScope.snapshot()
         let scale = scope.mappingScale()
         inputInjector.inject(
-            kind: kind, canvasX: canvasX, canvasY: canvasY, a: a, b: b,
+            kind: kind, canvasX: canvasX, canvasY: canvasY, a: a,
+            b: HostInputInjector.admittedB(kind: kind, b: b, agentInput: agentInput),
             scope: scope, mappingScale: scale,
             onFirstInject: { [weak self] firstKind in
                 self?.emitStatus("remote input active (first event kind \(firstKind))")

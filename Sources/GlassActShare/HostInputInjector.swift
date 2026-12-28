@@ -177,10 +177,31 @@ public final class HostInputInjector: @unchecked Sendable {
     private var heldClickState: Int64 = 1
     private var loggedFirstInject = false
 
+    /// What one open press that carried a character (`b` ≠ 0, §3.8), keyed by
+    /// its incoming key code (`x`), resolved to on its down. Repeats, the up and
+    /// every release use this, never a new lookup.
+    public enum ResolvedPress: Equatable, Sendable {
+        /// Post this key. `chord`: the flags came from the viewer (`b` < 0);
+        /// otherwise they are the layout's own Shift/Option for the text.
+        case key(code: CGKeyCode, flags: UInt32, chord: Bool)
+        /// Type this text on down and repeat; the up posts nothing.
+        case unicode([UInt16])
+        /// Post nothing on down, repeat or up.
+        case nothing
+    }
+
+    /// The table for the Mac's current layout, or nil (keys that carry a
+    /// character then post by position).
+    private let layoutTable: @Sendable () -> LayoutKeyTable?
+    /// Open presses that carried a character, by incoming key code.
+    public private(set) var resolvedPresses: [Int: ResolvedPress] = [:]
+
     public init(sink: any InputEventSink = CGEventInputSink(),
-                ensureTrusted: (@Sendable () -> Bool)? = nil) {
+                ensureTrusted: (@Sendable () -> Bool)? = nil,
+                layoutTable: (@Sendable () -> LayoutKeyTable?)? = nil) {
         self.sink = sink
         self.ensureTrusted = ensureTrusted ?? { sink.isTrusted }
+        self.layoutTable = layoutTable ?? { LiveKeyboardLayout.shared.table() }
     }
 
     public var hasHeldInput: Bool {
@@ -275,6 +296,9 @@ public final class HostInputInjector: @unchecked Sendable {
                     }
                 }
             }
+            // A key that says which character it means (`b` ≠ 0).
+            if injectResolvedKey(down: kind == 5, code: canvasX, rawFlags: rawFlags, b: b,
+                                 onTextFocusPoke: onTextFocusPoke) { break }
             // A down for a key already down is the Viewer's key repeat: mark it
             // one, as a keyboard's repeats are (and Screen Sharing's), so apps
             // and VMs don't read it as a fresh press.
@@ -290,6 +314,55 @@ public final class HostInputInjector: @unchecked Sendable {
         default:
             break
         }
+    }
+
+    /// A key that carries a character (`b` ≠ 0 on its down), by one press start
+    /// to end: the down resolves it on the Mac's current layout and keeps the
+    /// answer; a repeat reuses it; the up releases what it resolved to.
+    /// False (nothing done) for a key posted by position: `b` = 0 on a new
+    /// press, a down for a press already open without a character, an up of
+    /// such a press, or a resolution of `.positional`.
+    private func injectResolvedKey(down: Bool, code incoming: Int, rawFlags: UInt32, b: Int,
+                                   onTextFocusPoke: () -> Void) -> Bool {
+        let repeated = down && keysDown.contains(incoming)
+        let press: ResolvedPress
+        if let open = resolvedPresses[incoming] {
+            press = open
+        } else {
+            // (a modifier key types nothing: a character on one is ignored)
+            guard down, b != 0, !repeated, !(54...63).contains(incoming) else { return false }
+            switch layoutTable()?.resolve(b: Int32(truncatingIfNeeded: b), flags: rawFlags) ?? .positional {
+            case .positional:
+                return false
+            case let .key(code, flags):
+                press = .key(code: code, flags: flags, chord: b < 0)
+            case let .unicodeText(text):
+                press = .unicode(Array(text.utf16))
+            case .nothing:
+                press = .nothing
+            }
+        }
+        if down {
+            keysDown.insert(incoming)
+            resolvedPresses[incoming] = press
+        } else {
+            keysDown.remove(incoming)
+            resolvedPresses[incoming] = nil
+            onTextFocusPoke()
+        }
+        switch press {
+        case let .key(code, flags, chord):
+            // A chord posts the viewer's flags, the up its own, as a key without
+            // a character does; text posts exactly the layout's Shift/Option.
+            let posted = chord && !down ? rawFlags : flags
+            sink.postKey(code: code, keyDown: down, repeated: repeated,
+                         rawFlags: posted, heldKeyCodes: keysDown)
+        case let .unicode(units):
+            if down { sink.postUnicodeChunk(units) }
+        case .nothing:
+            break
+        }
+        return true
     }
 
     /// `TEXT_INPUT` → Unicode key events (20 UTF-16 units per event, the most
@@ -343,6 +416,7 @@ public final class HostInputInjector: @unchecked Sendable {
         let hadMouse = mouseButtonsDown != 0
         defer {
             keysDown.removeAll()
+            resolvedPresses.removeAll()
             mouseButtonsDown = 0
         }
         guard (releasedKeys > 0 || hadMouse), sink.isTrusted else { return (0, false) }
@@ -350,11 +424,13 @@ public final class HostInputInjector: @unchecked Sendable {
         // order so chorded keys never lift after their modifier has already gone up.
         let nonModifiers = keysDown.filter { !(54...63).contains($0) }.sorted()
         let modifiers = keysDown.filter { (54...63).contains($0) }.sorted()
-        for code in nonModifiers {
-            sink.postKeyRelease(code: CGKeyCode(code))
-        }
-        for code in modifiers {
-            sink.postKeyRelease(code: CGKeyCode(code))
+        for code in nonModifiers + modifiers {
+            // A press that carried a character releases what it resolved to.
+            switch resolvedPresses[code] {
+            case nil: sink.postKeyRelease(code: CGKeyCode(code))
+            case let .key(resolved, _, _)?: sink.postKeyRelease(code: resolved)
+            case .unicode?, .nothing?: break
+            }
         }
         keysDown.removeAll()
         let at = sink.currentPointerLocation() ?? .zero
@@ -396,6 +472,13 @@ public final class HostInputInjector: @unchecked Sendable {
         case 6: "key up"
         default: "input \(kind)"
         }
+    }
+
+    /// INPUT's `b` as the injector may use it. An agent's keys post by position
+    /// (`b` = 0): the audit log records the key code sent (§14), so that has to
+    /// be the key pressed. Other kinds keep `b` (a button, a scroll's dy).
+    public static func admittedB(kind: Int, b: Int, agentInput: Bool) -> Int {
+        agentInput && (kind == 5 || kind == 6) ? 0 : b
     }
 
     /// A key-down for the audit log: shortcuts (⌘, ⌃ or ⌥ held) by key code;

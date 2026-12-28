@@ -555,7 +555,26 @@ A geometry request alone never starts audio.
 **Enums:**
 - **INPUT kinds** (low 7 bits): 1 move, 2 down / 3 up (a = clicks, b = button),
   4 scroll in lines / 7 scroll in points (a = dx, b = dy), 5 keyDown / 6 keyUp
-  (x = CGKeyCode, a = CGEventFlags).
+  (x = CGKeyCode, a = CGEventFlags, b = the character meant, or 0).
+  - A key's x is a US key position. b lets a viewer whose keyboard isn't the
+    Mac's (a phone's on-screen one) say what the key means, and the host then
+    presses the key for it on the Mac's current layout (`LayoutKeyTable`, built
+    from the layout's own data and rebuilt when the input source changes), so a
+    Dvorak Mac gets what was typed:
+    - b > 0: completed text, that Unicode scalar. The host posts the layout's
+      own Shift and Option for it, whatever a says, or types it as Unicode text
+      if no key does. With ⌘ or ⌃ in a, b is ignored.
+    - b < 0: a shortcut, −b its base character ("c" for ⌘C). a is kept. ⌘
+      looks in the layout's Command table; ⌃ in the ordinary one, then the
+      Command one. With no key for it nothing is posted, except that a digit
+      goes by position (French needs Shift for it, on the same key).
+    - b = 0: x is posted as sent. Glass Act's own Viewers always send this.
+    - An agent's key (§14) ignores b, so its audit log names the key pressed.
+    - The down decides: its repeats, up and end-of-session release go to the
+      key it chose, even if the layout changes meanwhile.
+    - Older hosts ignore b, so x and a always carry the US key too. b needs no
+      caps bit: it is 0 in every key a released Viewer sends. Its use is Duo
+      Desktop's (github.com/Stratechery/duo-desktop).
   - Flag `0x80` marks agent-generated input, which the host runs through agent
     policy (§14).
   - Sharing a display, the host clamps a move's or click's x and y to the
