@@ -575,6 +575,9 @@ public final class HostShareServer: @unchecked Sendable {
         if options.capabilities.contains(.singleWindow) { _ = windowController }
         if options.capabilities.contains(.textFocus) { _ = textFocusWatch }
         if options.capabilities.contains(.remoteUnlock) { _ = remoteUnlock }
+        // The Mac's keyboard layout, for keys that carry a character (§3.8): read
+        // here, on the main thread, and again on input source changes.
+        if options.capabilities.contains(.input) { LiveKeyboardLayout.shared.start() }
         guard !isListening else { return }
         if options.requireScreenRecordingPreflight, !CGPreflightScreenCaptureAccess() {
             emitStatus("needs Screen Recording — grant Glass Act in System Settings › Privacy, then reopen")
