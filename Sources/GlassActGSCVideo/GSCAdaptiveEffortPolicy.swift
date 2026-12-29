@@ -440,3 +440,40 @@ public struct GSCAdaptiveEffortPolicy: Sendable, Equatable {
         lastStepUpTime = now
     }
 }
+
+/// Whether the encoder has stayed behind 60 frames a second of changes: a running sum of what each
+/// inter frame's encode took over the 16.7 ms between two frames, less what the quick ones gave back.
+///
+/// Prefer Smooth Motion then lets 2 frames wait instead of 3 (§4.6). While the encoder is behind, the
+/// third only adds a frame's encode to every frame's latency; while it keeps up on average, the third
+/// carries it over a burst of 3 or 4 slow frames (a page flip), so the sum has to outgrow those.
+public struct GSCBacklog: Sendable, Equatable {
+    public static let frameMS = 1000.0 / 60
+    /// Behind from here: about 9 frames of dense 5K maps, 12-19 of film on an M4 Pro. Bursts in
+    /// `photos` and scrolling stay under it, not under 100 ms (BENCHMARKS 2026-12-28).
+    public static let enterMS = 150.0
+    /// The sum's ceiling, so a long film doesn't take as long to forget.
+    public static let maxMS = 2 * enterMS
+    /// A pause longer than this counts as time to catch up.
+    public static let idleGapMS = 100.0
+    /// The most frames in the encoder while behind.
+    public static let maxPendingFrames = 2
+
+    public private(set) var behindMS = 0.0
+    /// True from `enterMS` until the sum is back to 0.
+    public private(set) var isBehind = false
+    private var lastSeconds: Double?
+
+    public init() {}
+
+    /// An inter frame encoded in `milliseconds`, finished at `now` (seconds, monotonic).
+    public mutating func observe(milliseconds: Double, now: Double) {
+        if let last = lastSeconds {
+            let idle = (now - last) * 1000 - milliseconds
+            if idle > Self.idleGapMS { behindMS = max(0, behindMS - idle) }
+        }
+        lastSeconds = now
+        behindMS = min(Self.maxMS, max(0, behindMS + milliseconds - Self.frameMS))
+        if behindMS >= Self.enterMS { isBehind = true } else if behindMS == 0 { isBehind = false }
+    }
+}

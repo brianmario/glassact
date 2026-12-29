@@ -57,7 +57,7 @@ public protocol VideoRegionEncoder: AnyObject {
     /// Prefer Smooth Motion (§4.6): encode as fast as the hardware can, trading quality for every
     /// millisecond, on any link. Set before `start(...)`; the encoder may only read it there.
     /// Returns true when a stream already running needs a new encoder to follow the change.
-    /// Default no-op: only VideoToolbox's HEVC has the choice.
+    /// Default no-op: VideoToolbox's HEVC restarts for it, and `GSC4` lets fewer frames wait.
     @discardableResult
     func setLatencyPriority(_ on: Bool) -> Bool
     /// The Viewer shows reduced frames (`WireCaps.videoReducedFrames`, §4.6): the encoder may code
