@@ -99,6 +99,7 @@ import GlassActTestSupport
         s.fallBehind()
         #expect(s.codec == Self.hevc && s.swaps == 1)
         #expect(s.script.maxFrameQP == HostEngine.smoothMaxFrameQP)
+        #expect(s.h.host.videoRate.maxRateBytesPerSecond == VideoRateController.gsc4MaxRate, "the send rate stays GSC4's")
         s.play(ms: 3000, dense: true)
         #expect(s.codec == Self.hevc && s.swaps == 1, "the 1 Hz codec upgrade leaves it there")
         s.play(ms: 1300, dense: false)

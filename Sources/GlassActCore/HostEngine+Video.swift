@@ -144,13 +144,14 @@ extension HostEngine {
 
     /// Updates both `videoRate.minRateBytesPerSecond` and `videoRate.maxRateBytesPerSecond`
     /// (`40 Mbps` for 2-region spatial tandem, single-region 4:4:4 `GSC4`, or high-resolution
-    /// `>= 2.0 MP` 10-bit/HDR streams; `20 Mbps` for 8-bit single-region 4:2:0).
+    /// `>= 2.0 MP` 10-bit/HDR streams, or HEVC in for `GSC4` by content; `20 Mbps` for other 8-bit
+    /// single-region 4:2:0).
     func updateVideoRateBounds() {
         updateVideoRateFloor()
         if regionActiveCount >= 2 {
             videoRate.maxRateBytesPerSecond = 2 * VideoRateController.maxRate
         } else if regionActiveCount == 1,
-                  regionSlots[0].codec == VideoCodec.gsc4
+                  regionSlots[0].codec == VideoCodec.gsc4 || contentCodec.onHEVC
                     || (colorMode.is10Bit && regionPixelRect.w * regionPixelRect.h >= 2_000_000) {
             videoRate.maxRateBytesPerSecond = VideoRateController.gsc4MaxRate
         } else if !regionActive,
