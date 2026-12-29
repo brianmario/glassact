@@ -1866,12 +1866,14 @@ clear.
     second (it can't keep up), or more than 26 ms a frame, HEVC's own time at
     5K, at 20 captures a second or more. The real capture rate matters: photos
     paged at 20 a second suit `GSC4`, the same cost at 60 doesn't.
-  - Only on a link with room (`LinkRoomPolicy`) that hasn't been measured
-    under 40 Mbit/s (HEVC's dense 5K60 is about 35), and that has carried
+  - Only on a link with room (`LinkRoomPolicy`) whose video rate
+    hasn't backed off from `GSC4`'s 40 Mbit/s ceiling (HEVC's dense 5K60 is
+    about 35) and whose capacity hasn't read below it, and that has carried
     20 Mbit/s unless its RTT is a LAN's (15 ms).
   - HEVC keeps `GSC4`'s 40 Mbit/s send ceiling instead of 4:2:0's 20.
-  - HEVC then runs at the looser frame-QP ceiling of a thin link (38, not 34),
-    set before its first frame: at 34 dense motion took up to twice the bytes.
+  - HEVC then runs at a looser frame-QP ceiling (42, not 34), set before its
+    first frame: at 34 dense motion took up to twice `GSC4`'s bytes, and at 38
+    it lost frames on 30–60 Mbit/s links.
   - Back to `GSC4` after 1 s in which no capture changed over 20 % of the
     region's 64×64s, before a still region would dissolve. The sync frame is
     then out of the way of motion, and `GSC4` can sharpen the picture.

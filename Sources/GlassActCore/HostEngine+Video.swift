@@ -908,6 +908,7 @@ extension HostEngine {
         if contentCodec.onHEVC, codec != VideoCodec.hevc || !policyPreferSmoothness {
             // Something else moved the region, or `upgradeRegionCodec` now will.
             contentCodec.leave(nowUS: nowUS)
+            updateVideoRateBounds()
             return
         }
         guard policyPreferSmoothness, upgradesLiveRegions, videoRecoveryRung == 0, !regionUpgradeFailed,
@@ -2124,7 +2125,9 @@ extension HostEngine {
     /// encoder's default. HEVC that `followContentCodec` chose has the looser one on any link: its
     /// default held dense motion over the target rate (BENCHMARKS "Codec by content").
     var regionMaxFrameQP: Int? {
-        sharpCeiling ? Self.sharpMaxFrameQP : smoothFloor || contentCodec.onHEVC ? Self.smoothMaxFrameQP : nil
+        sharpCeiling ? Self.sharpMaxFrameQP
+            : contentCodec.onHEVC ? ContentCodecPolicy.maxFrameQP
+            : smoothFloor ? Self.smoothMaxFrameQP : nil
     }
 
     /// Prefer smooth motion (§4.6): the looser ceiling while the link has no

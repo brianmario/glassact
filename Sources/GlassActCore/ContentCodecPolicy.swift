@@ -29,8 +29,13 @@ struct ContentCodecPolicy {
     /// Or it keeps up, but each frame takes longer than fast HEVC's (about 26 ms at 5K), at a film's rate or more.
     static let slowFrameUS = 26_000
     static let slowFrameCaptures = 20
-    /// A link measured under 40 Mbit/s stays on `GSC4`: HEVC's dense 5K60 is about 35, and at 30 it lost frames.
+    /// `GSC4`'s own send ceiling, 40 Mbit/s: a video rate that has backed off from it, or a capacity read below
+    /// it, stays on `GSC4` (HEVC's dense 5K60 is about 35). A slower link whose rate hasn't backed off yet still
+    /// passes.
     static let minLinkBytesPerSecond = 5_000_000
+    /// HEVC's frame-QP ceiling here. At 34 dense motion took up to twice `GSC4`'s bytes and at 38 it lost frames on
+    /// 30-60 Mbit/s links; at 42 it is still sharper than `GSC4`.
+    static let maxFrameQP = 42
     /// Either has to last this long.
     static let holdUS: UInt64 = 500_000
 

@@ -542,7 +542,7 @@ against the same captures in the off run (range of the rounds' p50, or p50 / p95
   there: encode p50 25.1 against 13.5 ms over the recording, +14 % bytes. A busy GPU can set the rule off.
 - **What a switch costs**, the new stream's first frame: to HEVC 49–58 ms of encode, 12–40 ms of decode,
   205–565 KB. Back to `GSC4` 92–313 ms, 69–165 ms and 0.5–2.6 MB, after 1 s of calm. One return on `video` took
-  4.3 s to encode, waiting for the encoder's output; 12 repeats of that stretch took 97–247 ms. Not
+  4.3 s to encode, waiting for the encoder's output; 12 repeats of that stretch, at load 4–50, took 97–247 ms. Not
   explained; another program using the GPU is a guess.
 - Every run: no undecodable frame, and the settled canvas byte-identical.
 
@@ -573,8 +573,9 @@ is the same at all four.
   `GSC4` isn't held to real time, as above.
 - **HEVC keeps `GSC4`'s 40 Mbit/s send ceiling** (`updateVideoRateBounds`). At the 20 Mbit/s of other 4:2:0 streams it
   got 421 frames near at 45 Mbit/s, 481 near at 60, and 301–308 far at 60.
-- **A link measured under 40 Mbit/s stays on `GSC4`.** That doesn't catch the near 30 Mbit/s link, which still switches and loses
-  frames: the video rate read its own 40 Mbit/s ceiling at the switch. Far at 30, it didn't switch.
+- **A link whose video rate has backed off from that ceiling stays on `GSC4`**, as does one whose capacity read below
+  it. The rate can't read above the ceiling, so this can't tell a 30 Mbit/s link that hasn't backed off yet from a fast one: near at 30
+  it still switches and loses frames. Far at 30, it didn't switch.
 - At 3 and 12 Mbit/s, near and far (`movie`; `video` at 12), three rounds: no switches. The first rule switched at 12
   Mbit/s 30–40 ms away, before the link had been measured (frames 299 → 273): a far link now has to have carried 20
   Mbit/s first (`linkProvenOrNear`).
