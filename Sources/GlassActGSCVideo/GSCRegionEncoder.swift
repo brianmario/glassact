@@ -191,7 +191,20 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     }
 
     public var codecID: UInt8 { VideoCodec.gsc4 }
-    public var maxPendingFrames: Int { cachedMaxPendingFrames.load(ordering: .relaxed) }
+    /// The tier's depth (`GSCAdaptiveEffortPolicy`); with Prefer Smooth Motion at most 2 while the
+    /// encoder is behind (`GSCBacklog`).
+    public var maxPendingFrames: Int {
+        let depth = cachedMaxPendingFrames.load(ordering: .relaxed)
+        return latencyPriority.load(ordering: .relaxed) && cachedBehind.load(ordering: .relaxed)
+            ? min(depth, GSCBacklog.maxPendingFrames) : depth
+    }
+    /// Prefer Smooth Motion (§4.6): a shorter queue while the encoder is behind. The engine reads
+    /// `maxPendingFrames` at every submit, so a running stream follows without a new encoder.
+    @discardableResult
+    public func setLatencyPriority(_ on: Bool) -> Bool {
+        latencyPriority.store(on, ordering: .relaxed)
+        return false
+    }
     public var adaptiveEffortTier: Int { cachedEffortTier.load(ordering: .relaxed) }
     public var isComputeOverloaded: Bool { cachedComputeOverloaded.load(ordering: .relaxed) }
     public var needsPostMotionRefine: Bool { pendingPostMotionRefine.load(ordering: .relaxed) }
@@ -428,6 +441,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private let pendingLosslessSettle = Atomic<Bool>(false)
     private let cachedNonExactSB32 = Atomic<Int>(0)
     private let cachedMaxPendingFrames = Atomic<Int>(3)
+    private let latencyPriority = Atomic<Bool>(false)
+    private let cachedBehind = Atomic<Bool>(false)
+    private var backlog = GSCBacklog() // under `rateLock`
     private let cachedEffortTier = Atomic<Int>(0)
     private let cachedComputeOverloaded = Atomic<Bool>(false)
 
@@ -521,6 +537,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 )
             }
             effortPolicy = seeded
+            backlog = GSCBacklog()
+            cachedBehind.store(false, ordering: .relaxed)
             motionChurnScreens = 0
             motionLastTimeUS = 0
             configSent = false
@@ -857,6 +875,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
                 let (config, effortSnapshot): ([UInt8]?, (GSCAdaptiveEffortPolicy, Int)?) = self.rateLock.withLock {
                     var snap: (GSCAdaptiveEffortPolicy, Int)?
+                    if !isKey && !isRefinePass && !isLosslessSettlePass {
+                        self.observeBacklogLocked(milliseconds: overlappedInterWorkMS, now: nowSeconds)
+                    }
                     if self.adaptsEffort && self.fixedEffortTier == nil && !isRefinePass && !isLosslessSettlePass {
                         if isKey {
                             self.effortPolicy.observeKey(
@@ -1171,6 +1192,16 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             return min(2, max(0, fixed))
         }
         return adaptsEffort ? effortPolicy.tier : 0
+    }
+
+    private func observeBacklogLocked(milliseconds: Double, now: Double) {
+        backlog.observe(milliseconds: milliseconds, now: now)
+        cachedBehind.store(backlog.isBehind, ordering: .relaxed)
+    }
+
+    /// Package test hook: an inter frame's encode, as a written frame reports it.
+    package func observeBacklogForTesting(milliseconds: Double, now: Double) {
+        rateLock.withLock { observeBacklogLocked(milliseconds: milliseconds, now: now) }
     }
 
     private func syncEffortAtomicsLocked() {

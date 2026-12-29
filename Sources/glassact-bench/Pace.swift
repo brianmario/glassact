@@ -24,16 +24,18 @@ let paceCommand = Command(
         .choice("split", ["horizontal", "vertical"], "with --codec tandem: tile-aligned split axis — horizontal (default, top HEVC + bottom AV1) or vertical (left HEVC + right AV1)"),
         .int("hevc-pct", "<10-90>", 10...90, "with --codec tandem: percentage of tiles assigned to HEVC (default 50)"),
         .bool("timing", "with --codec hybrid/tandem/gsc4: print mean per-stage timing breakdown"),
+        .string("frame-times", "<file>", "with --codec gsc4: a CSV line per frame written: when, key, GPU, encode and wall ms, changed share"),
         .int("frames", "<n>", 2...2000, "trace frames to load and play (default 180; 59 MB each at 5K)"),
         .int("skip", "<n>", 0...100_000, "trace frames to skip first (default 0)"),
         .string("every", "<ms>", "a frame every ms, in real time (default 16.667: 60 fps)"),
         .int("pending", "<n>", 1...16, "frames waiting for the encoder before the engine skips (default 2, videoMaxPendingFrames)"),
+        .bool("encoder-pending", "let the encoder's own maxPendingFrames decide instead of --pending, as the engine does (not with tandem)"),
         .int("loops", "<n>", 1...100, "play the loaded frames this many times (default 1)"),
         .int("qindex", "<1-255>", 1...255, "with --codec hybrid/tandem: every picture at this qindex (HybridRegionEncoder.fixedQindex; a mostly-new picture's fast offset on top), not the rate controller's"),
         .int("gsc-q", "<1-63>", 1...63, "with --codec gsc4: every frame at this quantizer (1-63), no rate control"),
         .int("gsc-effort", "<0-2>", 0...2, "with --codec gsc4: pin GSC4 encoder effort tier (0 = full 4:4:4 default, 1 = fast, 2 = fastest; default adaptive)"),
         .bool("low-latency", "with --codec hevc: VideoToolbox's low-latency rate control"),
-        .bool("latency-priority", "with --codec hevc/tandem: HEVC as Prefer Smooth Motion sets it (setLatencyPriority: speed over quality)"),
+        .bool("latency-priority", "as Prefer Smooth Motion sets the encoder (setLatencyPriority): HEVC speed over quality; gsc4 a shorter queue while behind"),
         .choice("colour", I420Converter.Colour.allCases.map(\.rawValue), "with --codec hybrid/tandem: the pictures' conversion (default bt709Full, the live encoder's; av1seq's is bt709Video)"),
         .choice("color", ["srgb", "p3", "10bit", "hdr"], "color mode: srgb (default), p3, 10bit, hdr"),
         .bool("reduced", "with --codec hybrid/tandem: the Viewer shows reduced frames (WireCaps.videoReducedFrames), so runs of video softer than the region may be coded at half size (ReducedFramesPolicy)"),
@@ -42,6 +44,7 @@ let paceCommand = Command(
 
 private final class PaceState: @unchecked Sendable {
     var pending = 0
+    var frameTimes: [String] = []
     var submittedAt: [Double] = []
     var latencies: [Double] = []
     var delivered = 0
@@ -108,6 +111,7 @@ func runPace(_ opts: Options) throws {
         let gsc = GSCRegionEncoder(callbackQueue: queue)
         gsc.setColorMode(colorMode)
         gsc.setTargetFrameRate(targetHz)
+        gsc.setLatencyPriority(opts.has("latency-priority"))
         if opts.has("gsc-q") { gsc.fixedQ = opts.int("gsc-q", 24) }
         if opts.has("gsc-effort") { gsc.fixedEffortTier = opts.int("gsc-effort", 0) }
         encoder = gsc
@@ -143,7 +147,14 @@ func runPace(_ opts: Options) throws {
             }
         }
     } else if let gsc = encoder as? GSCRegionEncoder {
+        let perFrame = opts.has("frame-times")
         gsc.onWritten = { st in
+            if perFrame {
+                let share = st.sb32Total > 0 ? Double(st.sb32Changed) / Double(st.sb32Total) : 1
+                let line = String(format: "%.4f,%d,%.2f,%.2f,%.2f,%.4f", CACurrentMediaTime(), st.isKey ? 1 : 0,
+                                  st.gpuExecSeconds * 1000, st.encodeSeconds * 1000, st.wallSeconds * 1000, share)
+                s.lock.withLock { s.frameTimes.append(line) }
+            }
             guard !st.isKey else { return }
             s.lock.withLock {
                 s.qindexes.append(st.qUsed)
@@ -172,6 +183,7 @@ func runPace(_ opts: Options) throws {
 
     let run = PaceRun(frames: frames, width: w, height: h, loops: loops, every: everyMS / 1000, limit: limit,
                       encoder: encoder, state: s, queue: queue)
+    run.followsEncoder = opts.has("encoder-pending")
     run.start()
     run.done.wait()
     // what's still waiting comes out
@@ -184,13 +196,18 @@ func runPace(_ opts: Options) throws {
     let lat = s.latencies.sorted()
     func pct(_ p: Double) -> Double { lat.isEmpty ? .nan : lat[min(lat.count - 1, Int(p * Double(lat.count)))] * 1000 }
     let colorTag = colorMode == .sRGB8 ? "" : " [\(colorMode.description)]"
-    print(String(format: "pace: %@%@ %d×%d, %d frames (×%d) every %.3f ms, at most %d waiting",
-                 codec, colorTag, w, h, frames.count, loops, everyMS, limit))
+    print(String(format: "pace: %@%@ %d×%d, %d frames (×%d) every %.3f ms, at most %@ waiting",
+                 codec, colorTag, w, h, frames.count, loops, everyMS, opts.has("encoder-pending") ? "the encoder's own number" : "\(limit)"))
     print(String(format: "  ticks %d · submitted %d · skipped %d (%.1f %%) · delivered %d (%d empty) · %.1f frames a second over %.2f s of play · %.1f KB a frame",
                  ticks, submits, skips, 100 * Double(skips) / Double(ticks), s.delivered, s.empty,
                  Double(s.delivered) / playSeconds, playSeconds, Double(s.bytes) / 1024 / Double(max(1, s.delivered))))
     print(String(format: "  encode latency p50 %.1f ms · p95 %.1f ms · max %.1f ms · the engine's tick %.2f ms on average · ticks late %d",
                  pct(0.5), pct(0.95), lat.last.map { $0 * 1000 } ?? .nan, engineSeconds / Double(ticks) * 1000, late))
+    if let path = opts.string("frame-times") {
+        let lines = s.lock.withLock { s.frameTimes }
+        try (["seconds,key,gpu_ms,encode_ms,wall_ms,changed"] + lines).joined(separator: "\n")
+            .write(toFile: path, atomically: true, encoding: .utf8)
+    }
     if let hybrid = encoder as? HybridRegionEncoder, opts.has("reduced") {
         print("  reduced frames: \(hybrid.reducedStreams) streams at half size, \(hybrid.reducedPictures) of \(submits) pictures submitted")
     }
@@ -525,6 +542,8 @@ private final class PaceRun: @unchecked Sendable {
     let region: UnsafeMutableRawBufferPointer, last: UnsafeMutableRawBufferPointer
     var changed: [UInt8]
     var known = false
+    /// The encoder's own limit, not `limit` (--encoder-pending).
+    var followsEncoder = false
     var skips = 0, submits = 0, late = 0, tick = 0
     var engineSeconds = 0.0
     var t0 = 0.0
@@ -569,7 +588,7 @@ private final class PaceRun: @unchecked Sendable {
             }
         }
         last.copyMemory(from: UnsafeRawBufferPointer(region))
-        if s.pending >= limit {
+        if s.pending >= (followsEncoder ? encoder.maxPendingFrames : limit) {
             skips += 1  // (newest wins: the next tick's frame goes instead)
         } else {
             s.pending += 1
