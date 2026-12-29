@@ -1414,6 +1414,55 @@ struct GSCAdaptiveEffortMetalTests {
         queue.sync { encFresh.stop() }
     }
 
+    /// Prefer Smooth Motion lets 2 frames wait instead of 3, but only while the encoder is behind.
+    @Test func latencyPriorityShortensTheQueueOnlyWhileBehind() {
+        let encoder = GSCRegionEncoder(callbackQueue: DispatchQueue(label: "test.gsc4.pending"))
+        var now = 100.0
+        func frames(_ count: Int, _ ms: Double) {
+            for _ in 0..<count {
+                now += max(ms, GSCBacklog.frameMS) / 1000
+                encoder.observeBacklogForTesting(milliseconds: ms, now: now)
+            }
+        }
+        #expect(!encoder.setLatencyPriority(true), "a running stream follows as it is")
+        frames(60, 8)
+        #expect(encoder.maxPendingFrames == 3, "keeping up")
+        frames(30, 25)
+        #expect(encoder.maxPendingFrames == 2, "dense motion for half a second")
+        encoder.fixedEffortTier = 1
+        #expect(encoder.maxPendingFrames == 2)
+        encoder.fixedEffortTier = 0
+        #expect(!encoder.setLatencyPriority(false))
+        #expect(encoder.maxPendingFrames == 3, "Balanced and Prefer Sharpness keep the tier's depth")
+        encoder.setLatencyPriority(true)
+        #expect(encoder.maxPendingFrames == 2)
+        frames(60, 5)
+        #expect(encoder.maxPendingFrames == 3, "caught up")
+    }
+
+    @Test func backlogIgnoresBurstsAndForgetsOverAPause() {
+        var b = GSCBacklog(), now = 0.0
+        func frames(_ count: Int, _ ms: Double) {
+            for _ in 0..<count {
+                now += max(ms, GSCBacklog.frameMS) / 1000
+                b.observe(milliseconds: ms, now: now)
+            }
+        }
+        for _ in 0..<10 { // page flips: a few slow frames, then light ones
+            frames(4, 38)
+            #expect(!b.isBehind)
+            frames(16, 11)
+        }
+        #expect(!b.isBehind)
+        frames(200, 26)
+        #expect(b.isBehind && b.behindMS == GSCBacklog.maxMS, "a long film counts no more than the ceiling")
+        frames(10, 12)
+        #expect(b.isBehind, "a few quick frames aren't caught up")
+        now += 1
+        b.observe(milliseconds: 5, now: now)
+        #expect(!b.isBehind && b.behindMS == 0, "a second's pause is")
+    }
+
     @Test func overlappedGPUAndRansInterTimingKeepsFastGPUInTierZero444() {
         // Under 2-slot GPU/rANS pipeline overlap, Stage 1 (`prepareSeconds = 24 ms` on `workerQueue`)
         // and Stage 2 (`ransSeconds = 16 ms` on `ransQueue`) overlap to `24 ms/frame` (< 36 ms

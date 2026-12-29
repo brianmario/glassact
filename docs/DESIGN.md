@@ -1851,6 +1851,12 @@ clear.
   - VideoToolbox only reads them at a stream's start. A live region follows a
     changed preference within a second by restarting its encoder in place
     (`followLatencyPriority`: a new VIDEO_START and sync frame, no dissolve).
+  - `GSC4` follows the same call without a restart. With Prefer Smooth Motion at
+    most 2 frames wait in its encoder, where Tier 0 allows 3, but only while it
+    is behind (`GSCBacklog`: encode time over 16.7 ms a frame, summed; behind
+    from 150 ms until it is back to 0). While it keeps up, the third frame
+    carries it over bursts (BENCHMARKS "Prefer Smooth Motion: a shorter `GSC4`
+    queue while behind").
 - **Prefer smooth motion** (QUALITY preference 2, to a host advertising
   caps bit 3): while the link has no room (`LinkRoomPolicy`, the judgement
   the AV1 choice uses), the frame-QP ceiling loosens from 34 to
