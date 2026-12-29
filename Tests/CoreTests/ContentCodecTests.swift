@@ -10,7 +10,7 @@ import GlassActTestSupport
 
     /// The mock under a real codec's id, with the frame cost the test gives it.
     final class ScriptedEncoder: VideoRegionEncoder {
-        final class Script { var frameUS = 8_000, holds = false; var made: [UInt8] = [] }
+        final class Script { var frameUS = 8_000, holds = false, maxFrameQP: Int?; var made: [UInt8] = [] }
         let inner: MockVideoEncoder, script: Script
         init(_ codec: UInt8, _ script: Script) {
             (inner, self.script) = (MockVideoEncoder(codecID: codec), script)
@@ -24,6 +24,7 @@ import GlassActTestSupport
         func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
             if !script.holds { inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS) }
         }
+        func setMaxFrameQP(_ qp: Int?) { script.maxFrameQP = qp }
         func stop() { inner.stop() }
     }
 
@@ -95,10 +96,12 @@ import GlassActTestSupport
         #expect(s.codec == Self.gsc4 && s.swaps == 0, "GSC4 keeps up")
         s.fallBehind()
         #expect(s.codec == Self.hevc && s.swaps == 1)
+        #expect(s.script.maxFrameQP == HostEngine.smoothMaxFrameQP)
         s.play(ms: 3000, dense: true)
         #expect(s.codec == Self.hevc && s.swaps == 1, "the 1 Hz codec upgrade leaves it there")
         s.play(ms: 1300, dense: false)
         #expect(s.codec == Self.gsc4 && s.swaps == 2)
+        #expect(s.h.host.regionMaxFrameQP == nil)
         #expect(s.script.made == [Self.gsc4, Self.hevc, Self.gsc4])
         let (host, viewer) = (s.h.host.stats, s.h.viewer.stats)
         #expect(host.videoRegionsFormed == 1 && host.videoRegionsDissolved == 0, "in place")

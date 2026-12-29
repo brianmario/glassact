@@ -2120,9 +2120,10 @@ extension HostEngine {
     }
 
     /// The frame-QP ceiling the viewer's preference puts in force; nil = the
-    /// encoder's default.
+    /// encoder's default. HEVC that `followContentCodec` chose has the looser one on any link: its
+    /// default held dense motion over the target rate (BENCHMARKS "Codec by content").
     var regionMaxFrameQP: Int? {
-        sharpCeiling ? Self.sharpMaxFrameQP : smoothFloor ? Self.smoothMaxFrameQP : nil
+        sharpCeiling ? Self.sharpMaxFrameQP : smoothFloor || contentCodec.onHEVC ? Self.smoothMaxFrameQP : nil
     }
 
     /// Prefer smooth motion (§4.6): the looser ceiling while the link has no
