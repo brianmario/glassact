@@ -103,7 +103,7 @@ struct HostSettingsView: View {
                     .font(.system(size: 9, weight: .heavy))
                     .foregroundStyle(.white)
                     .frame(width: 16, height: 16)
-                    .background(.orange, in: Circle())
+                    .background(Color.orange.gradient, in: Circle())
                     .help(warning)
                     .accessibilityLabel(warning)
             }
