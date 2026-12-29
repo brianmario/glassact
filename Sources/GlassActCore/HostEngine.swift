@@ -65,6 +65,8 @@ public struct HostStats: Sendable {
     /// Live `GSC4` regions stepped down hitlessly to `AV1` / `HEVC` (or tandem) after
     /// sustained Tier-2 GPU compute overload (`stepDownOverloadedGSC4`, §4.6).
     public var videoCodecStepDowns = 0
+    /// Live regions moved between `GSC4` and HEVC by what is on screen (`followContentCodec`).
+    public var videoContentSwaps = 0
     /// Live encoders restarted in place to follow a changed latency preference
     /// (`followLatencyPriority`).
     public var videoLatencyRestarts = 0
@@ -584,6 +586,8 @@ public final class HostEngine: @unchecked Sendable {
     /// overload (`stepDownOverloadedGSC4`), dropping `GSC4` from `allowedVideoCodecs`
     /// for this grid and unlocking 2-region spatial tandem.
     package internal(set) var gsc4UnavailableForCurrentGrid = false
+    /// Which of `GSC4` and HEVC the content on screen calls for (Prefer Smooth Motion, §4.6).
+    var contentCodec = ContentCodecPolicy()
     /// Engine timestamp (`nowUS`) when `stepDownOverloadedGSC4` last marked `GSC4` unavailable
     /// (`0` = none, or `start(width:height:)` permanently refused this grid's working set).
     package internal(set) var gsc4StepDownAtUS: UInt64 = 0
@@ -2002,6 +2006,7 @@ public final class HostEngine: @unchecked Sendable {
         checkVideoDeliveryBudget(nowUS: nowUS)
         stepDownOverloadedGSC4(nowUS: nowUS)
         stepDownOverloadedAV1(nowUS: nowUS)
+        followContentCodec(nowUS: nowUS)
         // Video: captures may stop entirely (video paused on an otherwise-static
         // screen) — quiescence dissolve must not depend on encode ticks.
         // Scaled by the same adaptive patience as the tick-based limit: an

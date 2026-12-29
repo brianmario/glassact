@@ -1857,6 +1857,20 @@ clear.
     from 150 ms until it is back to 0). While it keeps up, the third frame
     carries it over bursts (BENCHMARKS "Prefer Smooth Motion: a shorter `GSC4`
     queue while behind").
+- **Codec by content** (Prefer Smooth Motion only, `followContentCodec`,
+  `ContentCodecPolicy`): `GSC4` shows light changes and short bursts sooner,
+  fast HEVC dense motion. A live region moves between them in place (a new
+  VIDEO_START and sync frame, no dissolve).
+  - To HEVC once `GSC4` stays behind: its `GSCBacklog` sum is at its 300 ms
+    ceiling while the screen moves, about a second into a film or a map being
+    panned. Scrolling and photos don't get there.
+  - Only on a link with room (`LinkRoomPolicy`) that hasn't shown less than
+    20 Mbit/s: a sync frame mid-motion costs most on a thin link.
+  - Back to `GSC4` after 1 s in which no capture changed over 20 % of the
+    region's 64×64s, before a still region would dissolve. The sync frame is
+    then out of the way of motion, and `GSC4` can sharpen the picture.
+  - Returning to HEVC within 5 s of leaving it doubles the shortest stay there,
+    from 1 s up to 8 s.
 - **Prefer smooth motion** (QUALITY preference 2, to a host advertising
   caps bit 3): while the link has no room (`LinkRoomPolicy`, the judgement
   the AV1 choice uses), the frame-QP ceiling loosens from 34 to

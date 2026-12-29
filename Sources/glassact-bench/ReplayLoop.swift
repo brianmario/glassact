@@ -1013,7 +1013,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     sync requests \(viewer.stats.videoSyncRequests) (answered \(host.stats.videoSyncRequestSyncs))  \
     gate skips: backlog \(host.stats.videoBacklogSkips) pacing \(host.stats.videoPacingSkips) encoder-full \(host.stats.videoEncoderFullSkips)  \
     link: \(host.linkReports) reports, capacity \(String(format: "%.2f", Double(host.linkCapacityBytesPerSecond * 8) / 1e6)) Mbit/s  \
-    regions without AV1 (thin link) \(host.stats.videoRegionsWithoutAV1)  codec upgrades \(host.stats.videoCodecUpgrades)\(host.stats.videoCodecStepDowns > 0 ? "  step-downs \(host.stats.videoCodecStepDowns)" : "")  \
+    regions without AV1 (thin link) \(host.stats.videoRegionsWithoutAV1)  codec upgrades \(host.stats.videoCodecUpgrades)\(host.stats.videoCodecStepDowns > 0 ? "  step-downs \(host.stats.videoCodecStepDowns)" : "")\(host.stats.videoContentSwaps > 0 ? "  content swaps \(host.stats.videoContentSwaps)" : "")  \
     auto-scale \(autoScaleUS.map { String(format: "at %.1f s", Double($0) / 1e6) } ?? "never")  \
     \(host.stats.videoStreamAborts > 0 || host.stats.videoRung2Fallbacks > 0 ? "aborts \(host.stats.videoStreamAborts) (rung1 \(host.stats.videoRung1Recoveries) rung2 \(host.stats.videoRung2Fallbacks) restarts \(host.stats.videoStallRestarts))  " : "")\
     gate at end: rate \(String(format: "%.2f", Double(host.videoRate.rate * 8) / 1e6)) Mbit/s, \
@@ -1226,6 +1226,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     var maxPendingFrames: Int { inner.maxPendingFrames }
     var adaptiveEffortTier: Int { inner.adaptiveEffortTier }
     var isComputeOverloaded: Bool { inner.isComputeOverloaded }
+    var staysBehind: Bool { inner.staysBehind }
     var needsPostMotionRefine: Bool { inner.needsPostMotionRefine }
     var supportsInStreamLosslessSettle: Bool { inner.supportsInStreamLosslessSettle }
     var needsLosslessSettle: Bool { inner.needsLosslessSettle }

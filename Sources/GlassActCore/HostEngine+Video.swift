@@ -390,6 +390,15 @@ extension HostEngine {
         }
     }
 
+    /// A cap, the video rate or a queued link reads below what two codecs' or HEVC's frames need
+    /// (`tandemMinLinkBytesPerSecond`, 20 Mbit/s). False while nothing has been measured.
+    var linkShownUnderTandemMinimum: Bool {
+        if videoRate.rate > 0 && videoRate.rate < Self.tandemMinLinkBytesPerSecond { return true }
+        if case let .capped(bytes) = rateLimit, bytes < Self.tandemMinLinkBytesPerSecond { return true }
+        let linkCap = linkCapacityBytesPerSecond
+        return linkCap > 0 && linkCap < Self.tandemMinLinkBytesPerSecond
+    }
+
     /// Whether a full-screen region of `(w × h)` spanning tile rows `r0...r1`
     /// should split horizontally into 2 spatial tandem regions:
     /// slot 0 (top half, `floor(rows/2)` rows) on hardware VT HEVC +
@@ -412,10 +421,8 @@ extension HostEngine {
         // On thin links, bandwidth (not single-encoder throughput) is the
         // bottleneck: keep single-region AV1 for full-frame prediction and one
         // keyframe instead of splitting across two codecs.
-        if videoRate.rate > 0 && videoRate.rate < Self.tandemMinLinkBytesPerSecond { return false }
-        if case let .capped(bytes) = rateLimit, bytes < Self.tandemMinLinkBytesPerSecond { return false }
+        if linkShownUnderTandemMinimum { return false }
         let linkCap = linkCapacityBytesPerSecond
-        if linkCap > 0 && linkCap < Self.tandemMinLinkBytesPerSecond { return false }
         // Before any bandwidth measurement proves >= 20 Mbit/s, allow immediate
         // cold-start tandem only on LAN-class RTT (<= 15 ms) or unmeasured local
         // rigs (srttUS == 0). High-RTT paths start on single-region AV1 (one
@@ -865,18 +872,69 @@ extension HostEngine {
             regionUpgradeFailed = true
             return
         }
-        // The old stream's frames still in its encoder come back under the old generation and
-        // are dropped (`videoEncoderDelivered`); its frames in flight are older than the START.
+        stats.videoCodecUpgrades += 1
+        replaceRegionEncoder(encoder, codec: best, generation: generation, nowUS: nowUS)
+        traceDrag("region codec upgrade tick=\(videoTickCounter) codec=\(best) bytesOut=\(stats.bytesOut)")
+    }
+
+    /// Puts a started encoder in place of the single region's: a new VIDEO_START and sync frame, no
+    /// dissolve. The old stream's frames still in its encoder come back under the old generation and
+    /// are dropped (`videoEncoderDelivered`); its frames in flight are older than the START.
+    private func replaceRegionEncoder(_ encoder: any VideoRegionEncoder, codec: UInt8, generation: UInt32,
+                                      nowUS: UInt64) {
         regionSlots[0].encoder?.stop()
         if regionSlots[0].startSent { regionSlots[0].shownGeneration = regionSlots[0].generation }
         regionGeneration = generation
         regionSlots[0].generation = generation
-        beginRegionStream(slotIndex: 0, encoder: encoder, codec: best, nowUS: nowUS)
+        beginRegionStream(slotIndex: 0, encoder: encoder, codec: codec, nowUS: nowUS)
         updateVideoRateBounds()
-        stats.videoCodecUpgrades += 1
-        onVideoCodecChanged?(best)
-        traceDrag("region codec upgrade tick=\(videoTickCounter) codec=\(best) bytesOut=\(stats.bytesOut)")
+        onVideoCodecChanged?(codec)
         submitInitialFrames()
+    }
+
+    /// Prefer Smooth Motion (§4.6): moves a live region from `GSC4` to fast HEVC once `GSC4` stays
+    /// behind the motion, and back once the screen is calm (`ContentCodecPolicy`).
+    ///
+    /// Only onto a link that hasn't shown itself slow: HEVC's extra frames cost bytes, and on a thin
+    /// link a sync frame mid-motion costs more than the codec gains (BENCHMARKS "Switch a live region's
+    /// codec in place"). The way back is always open: nothing moves then.
+    func followContentCodec(nowUS: UInt64) {
+        guard regionActive, regionActiveCount == 1, regionSlots[0].active, !contentPaused else { return }
+        let codec = regionSlots[0].codec
+        if contentCodec.onHEVC, codec != VideoCodec.hevc || !policyPreferSmoothness {
+            // Something else moved the region, or `upgradeRegionCodec` now will.
+            contentCodec.leave(nowUS: nowUS)
+            return
+        }
+        guard policyPreferSmoothness, upgradesLiveRegions, videoRecoveryRung == 0, !regionUpgradeFailed,
+              !hostIsBaseApple7GPU, !gsc4UnavailableForCurrentGrid,
+              negotiatedVideoCodecs.contains(VideoCodec.gsc4), negotiatedVideoCodecs.contains(VideoCodec.hevc)
+        else { return }
+        let next: UInt8
+        if contentCodec.onHEVC {
+            guard contentCodec.isCalm(nowUS: nowUS) else { return }
+            next = VideoCodec.gsc4
+        } else {
+            guard codec == VideoCodec.gsc4, regionSlots[0].encoder?.staysBehind == true,
+                  contentCodec.isMoving(nowUS: nowUS), linkRoom.hasRoom, !linkShownUnderTandemMinimum else { return }
+            next = VideoCodec.hevc
+        }
+        guard let encoder = videoEncoderFactory?(next) else { return }
+        let r = regionPixelRect
+        let generation = regionGeneration &+ 1
+        encoder.setColorMode(colorMode)
+        encoder.setTargetFrameRate(highRefreshNegotiated ? 120 : 60)
+        encoder.setLatencyPriority(policyPreferSmoothness)
+        guard encoder.start(width: r.w, height: r.h, onFrame: { [weak self] data, sync, config in
+            self?.videoEncoderDelivered(slotIndex: 0, generation: generation, data: data, sync: sync, config: config)
+        }) else {
+            regionUpgradeFailed = true // the stream it has goes on
+            return
+        }
+        if next == VideoCodec.hevc { contentCodec.enter(nowUS: nowUS) } else { contentCodec.leave(nowUS: nowUS) }
+        stats.videoContentSwaps += 1
+        replaceRegionEncoder(encoder, codec: next, generation: generation, nowUS: nowUS)
+        traceDrag("region codec by content tick=\(videoTickCounter) codec=\(next) bytesOut=\(stats.bytesOut)")
     }
 
     /// Restarts a live region's encoder when it can only follow a changed latency preference from a
@@ -1153,6 +1211,10 @@ extension HostEngine {
             }
         }
         let changed = totalChanged > 0
+        // Seen here and not as frames are submitted: a frame a gate skips is motion too.
+        if slot0Changed > 0, regionSlots[0].changedCount > 0 {
+            contentCodec.noteCapture(changedShare: Double(slot0Changed) / Double(regionSlots[0].changedCount), nowUS: nowUS)
+        }
 
         // Screen-wide quiescence bookkeeping.
         if changed {
@@ -2303,7 +2365,7 @@ extension HostEngine {
             let withoutAV1 = pool.filter { $0 != VideoCodec.av1 }
             if !withoutAV1.isEmpty { pool = withoutAV1 }
         }
-        if prefersHardwareHEVCForBaseApple7, pool.contains(VideoCodec.hevc) {
+        if contentCodec.onHEVC || prefersHardwareHEVCForBaseApple7, pool.contains(VideoCodec.hevc) {
             pool.removeAll { $0 == VideoCodec.hevc }
             pool.insert(VideoCodec.hevc, at: 0)
             return pool
@@ -2356,6 +2418,7 @@ extension HostEngine {
     /// and only newer records are sure to clear the overlay.
     func dissolveRegion(revealUnchanged: Bool = true, sendStop: Bool = true, nowUS: UInt64? = nil) {
         guard regionActive else { return }
+        contentCodec = ContentCodecPolicy()
         let overall = regionPixelRect
         let activeCount = regionActiveCount
         var totalRevealed = 0

@@ -462,6 +462,9 @@ public struct GSCBacklog: Sendable, Equatable {
     public private(set) var behindMS = 0.0
     /// True from `enterMS` until the sum is back to 0.
     public private(set) var isBehind = false
+    /// The sum is at its ceiling: dense motion for a second or two, the point where Prefer Smooth
+    /// Motion moves the region to HEVC (`VideoRegionEncoder.staysBehind`).
+    public var isFarBehind: Bool { behindMS >= Self.maxMS }
     private var lastSeconds: Double?
 
     public init() {}

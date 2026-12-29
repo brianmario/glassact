@@ -95,6 +95,9 @@ public protocol VideoRegionEncoder: AnyObject {
     /// (`GSCRegionEncoder`, §4.6), signaling `HostEngine` to step the live region down
     /// hitlessly to the next negotiated codec (`AV1` or hardware `HEVC`). Default false.
     var isComputeOverloaded: Bool { get }
+    /// The encoder has been unable to keep up with the changes for a while, not just over a burst
+    /// (`ContentCodecPolicy`, §4.6). Default false: only `GSC4` reports it.
+    var staysBehind: Bool { get }
     /// True when the encoder holds unrefined high-quantizer motion distortion in its reference
     /// DPB and wants one low-`Q` inter settle frame once motion pauses (`GSCRegionEncoder`, §4.6).
     /// Default false.
@@ -146,6 +149,7 @@ public extension VideoRegionEncoder {
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
     var adaptiveEffortTier: Int { 0 }
     var isComputeOverloaded: Bool { false }
+    var staysBehind: Bool { false }
     var needsPostMotionRefine: Bool { false }
     var supportsInStreamLosslessSettle: Bool { false }
     var needsLosslessSettle: Bool { false }
