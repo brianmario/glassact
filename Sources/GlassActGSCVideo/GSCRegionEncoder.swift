@@ -213,7 +213,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     }
     public var needsLosslessSettle: Bool { pendingLosslessSettle.load(ordering: .relaxed) }
     /// Remaining non-exact `32×32` superblocks reported by the most recent encoded frame (`0` once bit-exact).
-    package var remainingNonExactSuperblocks32: Int { cachedNonExactSB32.load(ordering: .relaxed) }
+    public var remainingInexactSuperblocks32: Int { cachedNonExactSB32.load(ordering: .relaxed) }
 
     public static let postMotionRefineMinQ = 20
     public static let postMotionRefineStepDownQ = 5

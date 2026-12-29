@@ -743,6 +743,15 @@ public final class HostEngine: @unchecked Sendable {
     public static let gscLosslessSettleQuietUS: UInt64 = 700_000
     /// Minimum spacing (`120 ms`) between progressive `q = 1` lossless settle slices (§4.6).
     public static let gscLosslessSettleSliceIntervalUS: UInt64 = 120_000
+    /// Prefer Smooth Motion settles sooner (§4.6): the first exact slice after this much stillness, and
+    /// slices this far apart. Motion there is coded for speed, so the picture has further to go.
+    static let smoothSettleQuietUS: UInt64 = 300_000
+    static let smoothSettleSliceIntervalUS: UInt64 = 60_000
+    /// The first slice is this much smaller: it goes early to learn how much is left, and motion may resume.
+    static let smoothSettleFirstSliceDivisor = 4
+    /// The slices after the first wait for `gscLosslessSettleQuietUS` if more than this many of them are
+    /// still to come: paging through photos would throw them all away.
+    static let smoothSettleSoonSlices = 2
     /// Target wire serialization window (`160 ms` of effective video rate cap) per progressive
     /// `q = 1` lossless settle slice so resumed motion preempts within a single short flight.
     public static let gscLosslessSettleSliceTargetUS: UInt64 = 160_000

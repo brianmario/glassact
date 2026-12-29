@@ -107,6 +107,9 @@ public protocol VideoRegionEncoder: AnyObject {
     /// to the lossless source (`q_used > 1 || sb_non_exact > 0`) and owes progressive `q = 1`
     /// inter settle pass(es) once quiet (`GSCRegionEncoder`, §4.6). Default false.
     var needsLosslessSettle: Bool { get }
+    /// `32×32` superblocks the last exact slice left inexact. Only meaningful after a slice; before one the
+    /// encoder doesn't know. Default 0.
+    var remainingInexactSuperblocks32: Int { get }
     /// Arms a one-shot `q = 1` (`qstep = 4`, reversible `YCoCg-R` `4:4:4`) progressive lossless
     /// inter settle slice waking up to `maxWakeSuperblocks32` (`<= 0` = wake all) non-exact
     /// `32×32` superblocks on the next `encode(..., forceSync: false)` call (`GSCRegionEncoder`, §4.6).
@@ -149,6 +152,7 @@ public extension VideoRegionEncoder {
     var needsPostMotionRefine: Bool { false }
     var supportsInStreamLosslessSettle: Bool { false }
     var needsLosslessSettle: Bool { false }
+    var remainingInexactSuperblocks32: Int { 0 }
     @discardableResult
     func armProgressiveLosslessSettle(maxWakeSuperblocks32: Int) -> Bool { false }
     func armInitialStartupRefineIfNeeded() -> Bool { false }

@@ -1229,6 +1229,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     var needsPostMotionRefine: Bool { inner.needsPostMotionRefine }
     var supportsInStreamLosslessSettle: Bool { inner.supportsInStreamLosslessSettle }
     var needsLosslessSettle: Bool { inner.needsLosslessSettle }
+    var remainingInexactSuperblocks32: Int { inner.remainingInexactSuperblocks32 }
 
     func start(width: Int, height: Int,
                onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {

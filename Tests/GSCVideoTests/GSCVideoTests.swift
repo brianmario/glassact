@@ -2821,7 +2821,7 @@ struct GSCMetalEncoderAndLoopTests {
             }
             #expect(engineQueue.sync { host.activeVideoRegionCount == 1 && !host.hasSettledPersistentVideoRegion })
             let activeEnc = try #require(encodersBox.withLock { $0.last })
-            #expect(activeEnc.needsLosslessSettle && activeEnc.remainingNonExactSuperblocks32 > 0)
+            #expect(activeEnc.needsLosslessSettle && activeEnc.remainingInexactSuperblocks32 > 0)
 
             // Hold still across +180 ms perceptual refine and +700 ms `q = 1` lossless settle.
             try stepLAN(byUS: 1_000_000)
@@ -2829,7 +2829,7 @@ struct GSCMetalEncoderAndLoopTests {
             let q1Slices = writtenStats.withLock { $0.filter { $0.qUsed == 1 } }
             #expect(q1Slices.count == 1, "uncongested LAN 512×256 must settle in a single q=1 slice (got \(q1Slices))")
             #expect(q1Slices.first?.sb32NonExact == 0)
-            #expect(!activeEnc.needsLosslessSettle && activeEnc.remainingNonExactSuperblocks32 == 0)
+            #expect(!activeEnc.needsLosslessSettle && activeEnc.remainingInexactSuperblocks32 == 0)
 
             engineQueue.sync {
                 #expect(host.activeVideoRegionCount == 1)

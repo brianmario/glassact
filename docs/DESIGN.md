@@ -1566,6 +1566,11 @@ first negotiated codec whose encoder starts; START carries its id.
     bounded by `3,600 / 1,600 / 768` `32×32` superblocks per slice across Tiers
     `0 / 1 / 2`) so resumed user motion preempts within a single short flight and
     immediately resumes lossy inter streaming without tearing down the region.
+  - **Prefer Smooth Motion settles sooner** (`losslessSettleQuietUS`), as its
+    motion is coded for speed: the first slice goes after 300 ms, a quarter of
+    the size. It tells the Host how much is left. Two slices' worth or less
+    follows at once; more waits for the 700 ms, as a pause while paging through
+    photos would throw it away. Slices are then `≥ 60 ms` apart, not 120.
   - `q = 1` settle slices bypass `GSCRateController` and `GSCAdaptiveEffortPolicy`
     observation so lossless `TX_IDTX` bit counts and timings never inflate lossy
     `logBitsPerSuperblock` or step Tier-0 GPUs up while idle. Each delivery reports

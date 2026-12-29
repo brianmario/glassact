@@ -1401,11 +1401,13 @@ extension HostEngine {
         }
         let tickNowUS = max(lastEncodeNowUS, max(latestEngineNowUS, nowUS))
         let lastChange = regionSlots[0].lastAnyChangeUS > 0 ? regionSlots[0].lastAnyChangeUS : regionFormedAtUS
-        guard Self.elapsedUS(tickNowUS, since: lastChange) >= Self.gscLosslessSettleQuietUS else {
+        let lastSlice = regionSlots[0].lastLosslessSettleSubmitUS
+        let quietUS = losslessSettleQuietUS(sliceSent: lastSlice > lastChange, encoder: enc)
+        guard Self.elapsedUS(tickNowUS, since: lastChange) >= quietUS else {
             return false
         }
-        if regionSlots[0].lastLosslessSettleSubmitUS != 0,
-           Self.elapsedUS(tickNowUS, since: regionSlots[0].lastLosslessSettleSubmitUS) < Self.gscLosslessSettleSliceIntervalUS {
+        let intervalUS = policyPreferSmoothness ? Self.smoothSettleSliceIntervalUS : Self.gscLosslessSettleSliceIntervalUS
+        if lastSlice != 0, Self.elapsedUS(tickNowUS, since: lastSlice) < intervalUS {
             return false
         }
         let backlog = transport.videoBacklogBytes
@@ -1422,6 +1424,15 @@ extension HostEngine {
             freshQueueUS: freshQueueSignal ? videoPingQueueUS : nil,
             inFlightBytes: inFlight
         )
+    }
+
+    /// How long the screen has to be still before the next exact slice (§4.6). With Prefer Smooth Motion the
+    /// first goes early, and says how much is left; the rest follow at once if that is little.
+    func losslessSettleQuietUS(sliceSent: Bool, encoder: any VideoRegionEncoder) -> UInt64 {
+        guard policyPreferSmoothness else { return Self.gscLosslessSettleQuietUS }
+        let soon = Self.smoothSettleSoonSlices * progressiveLosslessSettleSliceBudget(slotIndex: 0)
+        return !sliceSent || encoder.remainingInexactSuperblocks32 <= soon
+            ? Self.smoothSettleQuietUS : Self.gscLosslessSettleQuietUS
     }
 
     /// Number of non-exact `32×32` superblocks to wake in the next `q = 1` progressive settle
@@ -1883,6 +1894,9 @@ extension HostEngine {
         var losslessBudget = 0
         if isLosslessSettle && !forceSync {
             losslessBudget = progressiveLosslessSettleSliceBudget(slotIndex: s)
+            if policyPreferSmoothness, regionSlots[s].lastLosslessSettleSubmitUS <= regionSlots[s].lastAnyChangeUS {
+                losslessBudget = max(32, losslessBudget / Self.smoothSettleFirstSliceDivisor)
+            }
             armedLosslessSettle = encoder.armProgressiveLosslessSettle(maxWakeSuperblocks32: losslessBudget)
             if !armedLosslessSettle {
                 return false
