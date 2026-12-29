@@ -106,13 +106,21 @@ import Testing
     @Test func pagingThroughLargePicturesCostsOneEarlySlice() {
         let session = Session()
         #expect(session.play(left: Self.much, stillMS: 600).count == 1)
-        for _ in 0..<3 { #expect(session.play(left: Self.much, stillMS: 600).isEmpty) }
+        for _ in 0..<2 { #expect(session.play(left: Self.much, stillMS: 600).isEmpty) }
 
         let slices = session.play(left: Self.much, stillMS: 3000)
         #expect(slices.first.map { (700..<740).contains($0.ms) } == true, "\(slices)")
         #expect(zip(slices, slices.dropFirst()).allSatisfy { $1.ms - $0.ms < 90 }, "60 ms apart: \(slices)")
         #expect(!session.encoder.needsLosslessSettle, "exact")
         #expect(session.play(left: 150).first.map { (300..<340).contains($0.ms) } == true)
+    }
+
+    /// It tries again after 4 s, so one large picture that never finished doesn't end the early start for good.
+    @Test func theEarlyStartComesBack() {
+        let session = Session()
+        // A page is 1.1 s.
+        let pages = (0..<6).map { _ in session.play(left: Self.much, stillMS: 600).count }
+        #expect(pages == [1, 0, 0, 0, 1, 0], "\(pages)")
     }
 
     /// Balanced and Prefer Sharpness keep 700 ms, and 120 ms between slices.
