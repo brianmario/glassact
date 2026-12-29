@@ -392,11 +392,11 @@ extension HostEngine {
 
     /// A cap, the video rate or a queued link reads below what two codecs' or HEVC's frames need
     /// (`tandemMinLinkBytesPerSecond`, 20 Mbit/s). False while nothing has been measured.
-    var linkShownUnderTandemMinimum: Bool {
-        if videoRate.rate > 0 && videoRate.rate < Self.tandemMinLinkBytesPerSecond { return true }
-        if case let .capped(bytes) = rateLimit, bytes < Self.tandemMinLinkBytesPerSecond { return true }
+    func linkShown(under minimum: Int) -> Bool {
+        if videoRate.rate > 0 && videoRate.rate < minimum { return true }
+        if case let .capped(bytes) = rateLimit, bytes < minimum { return true }
         let linkCap = linkCapacityBytesPerSecond
-        return linkCap > 0 && linkCap < Self.tandemMinLinkBytesPerSecond
+        return linkCap > 0 && linkCap < minimum
     }
 
     /// Whether a full-screen region of `(w × h)` spanning tile rows `r0...r1`
@@ -421,7 +421,7 @@ extension HostEngine {
         // On thin links, bandwidth (not single-encoder throughput) is the
         // bottleneck: keep single-region AV1 for full-frame prediction and one
         // keyframe instead of splitting across two codecs.
-        if linkShownUnderTandemMinimum { return false }
+        if linkShown(under: Self.tandemMinLinkBytesPerSecond) { return false }
         // Before any bandwidth measurement proves >= 20 Mbit/s, allow immediate
         // cold-start tandem only on LAN-class RTT (<= 15 ms) or unmeasured local
         // rigs (srttUS == 0). High-RTT paths start on single-region AV1 (one
@@ -920,7 +920,7 @@ extension HostEngine {
         } else {
             guard codec == VideoCodec.gsc4,
                   contentCodec.wantsHEVC(frameUS: regionSlots[0].encoder?.recentFrameUS ?? 0, nowUS: nowUS),
-                  linkRoom.hasRoom, !linkShownUnderTandemMinimum, linkProvenOrNear else { return }
+                  linkRoom.hasRoom, !linkShown(under: ContentCodecPolicy.minLinkBytesPerSecond), linkProvenOrNear else { return }
             next = VideoCodec.hevc
         }
         guard let encoder = videoEncoderFactory?(next) else { return }

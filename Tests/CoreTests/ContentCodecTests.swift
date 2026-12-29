@@ -168,7 +168,7 @@ import GlassActTestSupport
     /// A sync frame mid-motion costs most on a thin link.
     @Test func aThinLinkStaysOnGSC4() {
         let capped = Session()
-        capped.h.host.rateLimit = .capped(bytesPerSecond: HostEngine.tandemMinLinkBytesPerSecond - 1)
+        capped.h.host.rateLimit = .capped(bytesPerSecond: ContentCodecPolicy.minLinkBytesPerSecond - 1)
         let noRoom = Session()
         noRoom.h.host.linkRoom = LinkRoomPolicy()
         let far = Session()

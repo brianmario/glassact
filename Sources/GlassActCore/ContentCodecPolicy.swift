@@ -29,6 +29,8 @@ struct ContentCodecPolicy {
     /// Or it keeps up, but each frame takes longer than fast HEVC's (22-26 ms at 5K), at a film's rate or more.
     static let slowFrameUS = 26_000
     static let slowFrameCaptures = 20
+    /// A link measured under 40 Mbit/s stays on `GSC4`: HEVC's dense 5K60 is about 35, and at 30 it lost frames.
+    static let minLinkBytesPerSecond = 5_000_000
     /// Either has to last this long.
     static let holdUS: UInt64 = 500_000
 
