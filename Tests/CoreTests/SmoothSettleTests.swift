@@ -50,72 +50,81 @@ import Testing
         func stop() {}
     }
 
-    /// Plays motion that leaves `left` superblocks inexact, then holds still. Slices as (budget, ms after the
-    /// last change).
-    private func settle(left: Int, smooth: Bool, sharp: Bool = false, stillMS: Int = 1500)
-        -> (slices: [(budget: Int, ms: Int)], full: Int) {
+    /// A `GSC4` session. Each `play` is motion that leaves `left` superblocks inexact, then a still screen;
+    /// it returns the slices that asked for, as (budget, ms after the last change).
+    final class Session {
+        let encoder = SettlingEncoder(), h: Harness
         var rng = SplitMix64(seed: 1229)
-        let encoder = SettlingEncoder()
-        let h = Harness(width: 1920, height: 1152, video: true,
-                        hostCodecs: [VideoCodec.gsc4], viewerCodecs: [VideoCodec.gsc4],
-                        encoderFactory: { _ in encoder }, decoderFactory: { BlindDecoder() })
-        encoder.now = { h.now }
-        encoder.left = left
-        h.host.applyQualityPolicy(scalePct: 100, floor: QualityFloor.automatic, preferSharpness: sharp,
-                                  preferSmoothness: smooth)
-        h.frame.fillRandom(&rng)
-        h.encodeFrame()
-        var last: UInt64 = 0
-        for _ in 0..<30 {
-            h.frame.fillRect(x: 0, y: 0, w: 1024, h: 768, &rng)
-            last = h.now
+
+        init(smooth: Bool = true, sharp: Bool = false) {
+            let encoder = encoder
+            let h = Harness(width: 1920, height: 1152, video: true,
+                            hostCodecs: [VideoCodec.gsc4], viewerCodecs: [VideoCodec.gsc4],
+                            encoderFactory: { _ in encoder }, decoderFactory: { BlindDecoder() })
+            self.h = h
+            encoder.now = { [unowned h] in h.now }
+            h.host.applyQualityPolicy(scalePct: 100, floor: QualityFloor.automatic, preferSharpness: sharp,
+                                      preferSmoothness: smooth)
+            h.frame.fillRandom(&rng)
             h.encodeFrame()
-            h.run(untilUS: h.now + 16_667)
         }
-        #expect(h.host.activeVideoCodec == VideoCodec.gsc4, "setup")
-        for _ in 0..<(stillMS * 60 / 1000) {
-            h.encodeFrame(dirtyRects: [])
-            h.run(untilUS: h.now + 16_667)
+
+        func play(left: Int, stillMS: Int = 1500) -> [(budget: Int, ms: Int)] {
+            encoder.left = left
+            var last: UInt64 = 0
+            for _ in 0..<30 {
+                h.frame.fillRect(x: 0, y: 0, w: 1024, h: 768, &rng)
+                last = h.now
+                h.encodeFrame()
+                h.run(untilUS: h.now + 16_667)
+            }
+            #expect(h.host.activeVideoCodec == VideoCodec.gsc4, "setup")
+            for _ in 0..<(stillMS * 60 / 1000) {
+                h.encodeFrame(dirtyRects: [])
+                h.run(untilUS: h.now + 16_667)
+            }
+            return encoder.slices.map { ($0.budget, Int(($0.us &- last) / 1000)) }
         }
-        let full = h.host.progressiveLosslessSettleSliceBudget(slotIndex: 0)
-        return (encoder.slices.map { ($0.budget, Int(($0.us &- last) / 1000)) }, full)
     }
 
-    /// Little to send: exact within a few slices of 300 ms, the first a small one.
+    /// More than the slices after the first can finish soon (the region has 2160 superblocks).
+    static let much = 2000
+
+    /// Little to send: exact within a few slices of 300 ms, every time.
     @Test func aSmallSettleFinishesAtOnce() {
-        let probe = settle(left: 40, smooth: true)
-        #expect(probe.slices.count >= 1)
-        let (slices, full) = settle(left: probe.full, smooth: true)
-        #expect(slices.first.map { (300..<340).contains($0.ms) } == true, "\(slices)")
-        #expect(slices.first?.budget == max(32, full / HostEngine.smoothSettleFirstSliceDivisor))
-        #expect(slices.count == 2 && slices.last.map { $0.ms < 420 } == true, "\(slices)")
+        let session = Session()
+        for _ in 0..<3 {
+            let slices = session.play(left: 150)
+            #expect(slices.first.map { (300..<340).contains($0.ms) } == true, "\(slices)")
+            #expect(slices.count >= 2 && slices.allSatisfy { $0.ms < 450 }, "\(slices)")
+            #expect(!session.encoder.needsLosslessSettle)
+        }
     }
 
-    /// Much to send: one small slice, then nothing until the screen has been still as long as ever.
-    @Test func aLargeSettleWaitsAfterItsFirstSlice() {
-        let full = settle(left: 40, smooth: true).full
-        let (slices, _) = settle(left: 6 * full, smooth: true)
-        #expect(slices.first.map { (300..<340).contains($0.ms) } == true, "\(slices)")
-        #expect(slices.count > 3)
-        #expect(slices.dropFirst().allSatisfy { $0.ms >= 700 }, "\(slices)")
-        #expect(slices.dropFirst().prefix(3).last.map { $0.ms < 900 } == true, "60 ms apart, not 120: \(slices)")
+    /// Paging through photos: one early slice, then none on the pages after it. A picture that finishes brings
+    /// the early start back.
+    @Test func pagingThroughLargePicturesCostsOneEarlySlice() {
+        let session = Session()
+        #expect(session.play(left: Self.much, stillMS: 600).count == 1)
+        for _ in 0..<3 { #expect(session.play(left: Self.much, stillMS: 600).isEmpty) }
+
+        let slices = session.play(left: Self.much, stillMS: 3000)
+        #expect(slices.first.map { (700..<740).contains($0.ms) } == true, "\(slices)")
+        #expect(zip(slices, slices.dropFirst()).allSatisfy { $1.ms - $0.ms < 90 }, "60 ms apart: \(slices)")
+        #expect(!session.encoder.needsLosslessSettle, "exact")
+        #expect(session.play(left: 150).first.map { (300..<340).contains($0.ms) } == true)
     }
 
-    /// Motion that resumes within 700 ms has cost one small slice.
-    @Test func aShortPauseCostsOneSmallSlice() {
-        let full = settle(left: 40, smooth: true).full
-        #expect(settle(left: 6 * full, smooth: true, stillMS: 600).slices.count == 1)
-    }
-
-    /// Balanced and Prefer Sharpness keep 700 ms, full slices and 120 ms between them.
+    /// Balanced and Prefer Sharpness keep 700 ms, and 120 ms between slices.
     @Test func otherPreferencesSettleAsBefore() {
         for sharp in [false, true] {
-            let full = settle(left: 40, smooth: false, sharp: sharp).full
-            let (slices, _) = settle(left: 3 * full, smooth: false, sharp: sharp)
-            let small = settle(left: 3 * full, smooth: true).slices[0].budget
-            #expect(slices.count == 3 && small == max(32, slices[0].budget / HostEngine.smoothSettleFirstSliceDivisor), "\(slices)")
-            #expect(slices.first.map { (700..<740).contains($0.ms) } == true, "\(slices)")
-            #expect(zip(slices, slices.dropFirst()).allSatisfy { $1.ms - $0.ms >= 119 }, "\(slices)")
+            let session = Session(smooth: false, sharp: sharp)
+            for left in [150, Self.much, 150] {
+                let slices = session.play(left: left, stillMS: 3000)
+                #expect(slices.count >= (left == Self.much ? 2 : 1), "\(slices)")
+                #expect(slices.first.map { (700..<740).contains($0.ms) } == true, "\(slices)")
+                #expect(zip(slices, slices.dropFirst()).allSatisfy { $1.ms - $0.ms >= 119 }, "\(slices)")
+            }
         }
     }
 }
