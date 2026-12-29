@@ -442,7 +442,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
             let who = approval.device.isEmpty ? "A new viewer" : "“\(approval.device)”"
             onStatus("viewer \(QUICIdentity.abbreviatedKeyString(approval.fingerprint)) signed in from \(approval.address)")
             HostNotifications.post(title: "New viewer signed in",
-                                   body: "\(who) can now connect to this Mac. Forget it in Approved Viewers if that wasn’t you.")
+                                   body: "\(who) can now connect to this Mac. Forget it in Settings › Viewers if that wasn’t you.")
         case let .wrongPassword(address):
             failedSignIns += 1
             lastFailedSignInAddress = address
@@ -558,6 +558,9 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
 
     // MARK: - Display picker UI (`SCContentSharingPicker`)
 
+    /// Main thread: a display was picked since launch, instead of the main one.
+    private(set) var choseDisplay = false
+
     func presentPicker() {
         guard !isRunning, identity != nil else { return }
         MainActor.assumeIsolated { NSApp.activate() }
@@ -580,6 +583,7 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
             picker.remove(self)
             onStatus("display chosen — shared when a viewer connects")
             shareServer.setPreferredFilter(boxed.filter)
+            choseDisplay = true
         }
     }
 

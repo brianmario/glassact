@@ -43,6 +43,17 @@ final class HostPermissions {
 
     var requiredGranted: Bool { screenRecording && accessibility }
 
+    /// What's off and what that costs, or nil when nothing required is.
+    var missingSummary: String? {
+        if !screenRecordingAvailable { return "Screen recording isn’t allowed on this Mac" }
+        return switch (screenRecording || captureNeedsRelaunch, accessibility) {
+        case (false, false): "Screen recording and device control are off"
+        case (false, true): "Screen recording is off — viewers can’t see this screen"
+        case (true, false): "Device control is off — viewers can watch but not control"
+        case (true, true): captureNeedsRelaunch ? "Restart Glass Act Host to start recording" : nil
+        }
+    }
+
     /// macOS 27 can say whether a policy forbids screen recording; earlier
     /// systems can't, so they report it as allowed and setup offers the
     /// usual grant.
@@ -53,7 +64,26 @@ final class HostPermissions {
 
     @ObservationIgnored private var browser: NWBrowser?
 
+    #if DEBUG
+    /// Made-up answers, for the settings gallery: `refresh` leaves them alone.
+    @ObservationIgnored private var isSample = false
+
+    static func sample(granted: Bool) -> HostPermissions {
+        let sample = HostPermissions()
+        sample.isSample = true
+        sample.screenRecordingAvailable = true
+        sample.screenRecording = true
+        sample.accessibility = granted
+        sample.localNetwork = .allowed
+        sample.clipboard = granted ? .alwaysAllow : .ask
+        return sample
+    }
+    #endif
+
     func refresh() {
+        #if DEBUG
+        if isSample { return }
+        #endif
         let screen = CGPreflightScreenCaptureAccess()
         if screen != screenRecording { screenRecording = screen }
         let available = Self.screenRecordingAllowedByPolicy()

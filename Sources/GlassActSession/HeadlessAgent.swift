@@ -225,8 +225,8 @@ public final class HeadlessAgent {
             }
             continueAfterFailure(code: code, reason: reason)
         case .closed?:
-            onStatus("\(config.host) isn't accepting new viewers: on that Mac, choose who can connect in "
-                     + "Glass Act Host › Options › New Viewers")
+            onStatus("\(config.host) isn't accepting new viewers: on that Mac, choose who can connect under "
+                     + "New Viewers in Glass Act Host")
             stop("host isn't accepting new viewers")
         default: // no answer
             continueAfterFailure(code: nil, reason: reason)

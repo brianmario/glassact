@@ -63,12 +63,13 @@ other.
 1. **On the Mac you want to share**, launch **Glass Act Host**.
    - It lives in the menu bar. On first launch, setup asks for its
      permissions.
-   - The switch at the top of its menu turns sharing on and off.
-   - The menu also has **Copy Address** and **Copy Host Key**, and under
-     Options: bandwidth, Lock Screen When Viewer Leaves, Open at Login, and
-     visibility to nearby viewers.
-   - Turn on **Share System Audio** under **Options** to send sound from
-     apps on this Mac while sharing an entire display. It's off by default.
+   - It listens while it runs; quit it to stop sharing. The menu shows
+     what it's doing, copies this Mac's address, and disconnects a viewer.
+   - **Settings…** in the menu has the rest: this Mac's address and host key,
+     who can connect, agents, bandwidth, sound, permissions and updates.
+     Opening the app again while it runs shows the same window.
+   - Turn on **Share system audio** under **Picture & Sound** to send sound
+     from apps on this Mac while sharing an entire display. It's off by default.
      The microphone stays off, and sharing one window never shares sound.
 2. **On the other Mac**, launch **Glass Act Viewer**.
    - Pick the Host under **Nearby**, or type its address.
@@ -79,12 +80,13 @@ other.
    the user on the Host Mac, the way the Mac's own Screen Sharing does.
    Nothing pops up on the Host. Once you're in, that Viewer is remembered,
    and later connections need nothing.
-   - Host › Options › **New Viewers** changes this. **Ask Me Each Time**
+   - **New Viewers** in Host › Settings › Viewers changes this. **Ask me each time**
      shows a dialog on the Host with a 16-character verification code to
-     compare; **Don't Allow** admits only viewers already approved.
+     compare; **Don't allow** admits only viewers already approved.
    - Agents never get the password: they always use the dialog.
-   - Host › Approved Viewers… lists approved Viewers and agents. You can
-     rename them, forget them one at a time, or forget all of them.
+   - The same pane lists approved Viewers, and Settings › Agents approved
+     agents. You can rename them, forget them one at a time, or forget all
+     of them.
 
 **Ports:** the Host listens on UDP 4433 (control) and 4434 (pixels). When
 connecting over the internet, open both or use a VPN such as Tailscale.
@@ -136,7 +138,7 @@ Agents work two ways:
   this session**. It's off by default, because it lets any program running
   as you drive the remote Mac.
 
-**Host controls** for agents (Options › Agents):
+**Host controls** for agents (Settings › Agents):
 - a master switch for control;
 - a time limit (1 hour by default), after which input pauses until you
   resume it;
@@ -149,8 +151,8 @@ Agents work two ways:
 
 Both apps update themselves through [Sparkle](https://sparkle-project.org)
 from this repository's releases. On the second launch each asks whether to
-check automatically; **Check for Updates…** is in the Host's menu and the
-Viewer's app menu either way. An update installs only if it's signed with
+check automatically; you can also check by hand, in Host › Settings ›
+General and the Viewer's app menu. An update installs only if it's signed with
 the project's release key and by the same developer as the app you have.
 
 - **Install and Relaunch** goes ahead even while a viewer is connected (often
@@ -160,7 +162,7 @@ the project's release key and by the same developer as the app you have.
 - Host and Viewer don't have to be the same version: each updates on its own
   schedule. In the rare case a release can't talk to an older one, the Viewer
   says which one to update.
-- **Pre-releases:** turn on **Include Pre-release Updates** (Host menu or
+- **Pre-releases:** set **Pre-release updates** (Host › Settings › General or
   Viewer › Settings › Updates) to get release candidates automatically. If you
   install a release candidate by hand with that setting off, Sparkle keeps
   updating it to newer release candidates until the next full release ships,
@@ -172,7 +174,7 @@ macOS runs no code when an app is dragged straight to the Trash, so a plain
 delete leaves behind data, preferences, keychain keys, login items, and privacy
 grants.
 
-- **Glass Act Host:** choose **Uninstall Glass Act…** from the menu bar item.
+- **Glass Act Host:** choose **Uninstall…** in Settings › General.
   It shows what will be removed, clears Host data, logs, preferences, keychain
   key, and Open at Login, opens System Settings › Privacy & Security so you can
   remove its privacy entries, and moves the app to the Trash. (Your `glassact`
@@ -256,7 +258,7 @@ privately, not in a public issue.
 | Viewer data and logs (sandboxed) | `~/Library/Containers/app.glassact.viewer/Data/`; Help › Show Logs in Finder |
 | Viewer log, live | `/usr/bin/log stream --predicate 'subsystem == "app.glassact.viewer"'` |
 | logs uploaded to the Host | `~/Library/Logs/Glass Act/from-viewer/` |
-| Host crash and hang reports | `~/Library/Logs/Glass Act/CrashReports/`; Host › Developer › Show Crash Reports in Finder |
+| Host crash and hang reports | `~/Library/Logs/Glass Act/CrashReports/`; Host › Settings › Developer › Crash reports |
 | Viewer crash and hang reports | in its container, `…/Data/Library/Logs/Glass Act/CrashReports/`; Help › Show Crash Reports in Finder |
 | Host's unified log | `/usr/bin/log stream --predicate 'subsystem == "app.glassact.host"'` |
 
@@ -273,7 +275,7 @@ privately, not in a public issue.
 - Open work is in GitHub issues.
 
 Developer tools:
-- **Host › Developer › Record Trace** captures a `.scap` trace.
+- **Host › Settings › Developer › Record trace** captures a `.scap` trace.
 - `glassact-bench replay` runs a trace through the engines, including a
   faulty-network loop whose canvas must match exactly.
 - `glassact-trace` inspects traces.

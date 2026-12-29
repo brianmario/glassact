@@ -148,42 +148,15 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
         return item
     }
 
-    /// Host menu submenu for choosing how pre-release updates are offered.
-    func prereleaseMenuItem() -> NSMenuItem {
-        let current = Self.preference
-        let summary: String = switch current {
-        case .regular: "Off"
-        case .prereleaseOnce: "Until next full release"
-        case .prerelease: "Always"
-        }
-        let holder = NSMenuItem(title: "Pre-release Updates", action: nil, keyEquivalent: "")
-        holder.subtitle = summary
-        let sub = NSMenu()
-        let choices: [(UpdateChannel.Preference, String, String)] = [
-            (.regular, "Off",
-             Self.isRunningPrerelease
-                ? "Stay on this pre-release until the next full release"
-                : "Full releases only"),
-            (.prereleaseOnce, "Until Next Full Release",
-             "Follow release candidates, then switch back to Off"),
-            (.prerelease, "Always",
-             "Offer release candidates before every full release"),
-        ]
-        for (value, title, explanation) in choices {
-            let choice = NSMenuItem(title: title, action: #selector(setPrereleasePreference(_:)), keyEquivalent: "")
-            choice.target = self
-            choice.representedObject = value.rawValue
-            choice.state = current == value ? .on : .off
-            choice.subtitle = explanation
-            sub.addItem(choice)
-        }
-        holder.submenu = sub
-        return holder
+    /// Whether Sparkle checks on its own; it asks once, and Settings can change it.
+    var checksAutomatically: Bool {
+        get { controller?.updater.automaticallyChecksForUpdates ?? false }
+        set { controller?.updater.automaticallyChecksForUpdates = newValue }
     }
 
-    @objc func setPrereleasePreference(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let next = UpdateChannel.Preference(rawValue: raw) else { return }
+    var lastCheck: Date? { controller?.updater.lastUpdateCheckDate }
+
+    func setPreference(_ next: UpdateChannel.Preference) {
         Self.preference = next
         log("updates: pre-release mode \(next.rawValue)")
     }

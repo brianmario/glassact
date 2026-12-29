@@ -685,7 +685,7 @@ Host audio capture has two paths:
   `GlassActAudio.driver`, embedded under
   `Contents/Library/Audio/Plug-Ins/HAL/` inside `Glass Act Host.app` and
   installed into `/Library/Audio/Plug-Ins/HAL/GlassActAudio.driver` from the
-  Host menu's **System Audio** submenu). The plug-in is **strictly output-only**
+  Host's **Settings › Picture & Sound**). The plug-in is **strictly output-only**
   (zero input streams, `CanBeDefaultDevice(input) == 0`) so macOS never creates
   a fake microphone and never prompts for Microphone permission, and stays
   **hidden by default** (`kAudioPlugInPropertyDeviceList` empty) on `coreaudiod`
@@ -805,7 +805,7 @@ Capture runs only while something needs frames:
   immediately on `HostShareServer.stop()`). Stopping
   puts back what the session changed (the display's mode, a shared window's
   frame).
-- A trace being recorded (Developer › Record Trace) keeps capture running with
+- A trace being recorded (Settings › Developer) keeps capture running with
   or without a viewer.
 - Disconnect Viewer in the Host's menu ends the session from the Mac, with no
   lock afterwards: someone is there.
@@ -3061,7 +3061,7 @@ fixed seed.
 
 ## 7. Trace rig and metrics
 
-**Recorder** (Host › Developer › Record Trace, or Record 30 Seconds):
+**Recorder** (Host › Settings › Developer › Record trace, or Record 30 seconds):
 - Writes `.scap` files to `~/Library/Application Support/Glass Act/traces/`.
 - Writes frames raw while it records (`ScapRawWriter`, a `.scapraw` file) and compresses them when it
   stops (`ScapRaw.finish`): a 5K frame of video takes ~55 ms of LZ4, which on the capture queue would
@@ -3209,7 +3209,8 @@ rust/audio-driver/         Glass Act's output-only Core Audio `AudioServerPlugIn
 rust/native/               umbrella staticlib merging rust/av1 + rust/quic + rust/webp + rust/opus + rust/gpu-codec + rust/audio-driver into libglassact_rust.a
 scripts/vendor-libaom      re-vendors libaom from a checkout
 Apps/GlassActApps.xcodeproj
-  Host/                    thin menu-bar shell over HostShareServer + XPCHostListener: approvals, sign-in, picker, setup, settings
+  Host/                    thin menu-bar shell over HostShareServer + XPCHostListener: approvals, sign-in, picker, setup; the menu holds status and
+                           stopping a session, `Settings/` everything else (debug builds: `--settings-gallery <dir>` saves every pane)
   HostNetworkService/      sandboxed XPC service (`Contents/XPCServices/HostNetworkService.xpc`, #35): links only GlassActHostNetwork
   GlassActAudio-Info.plist universal output-only HAL driver (`Contents/Library/Audio/Plug-Ins/HAL/GlassActAudio.driver`, empty entitlements/profile)
   Viewer/                  thin window shell over ViewerController + GlassActCanvasView: connect, HUD notices, settings
@@ -3527,7 +3528,7 @@ markers, `ClipboardSync`) stays on its own Mac in either direction.
   Immutable Releases because published release assets are never modified. Drafts
   never enter the feed.
 - **Pre-release updates (`UpdateChannel.Preference`):** a 3-way setting in
-  the Host menu (**Pre-release Updates**) and Viewer (**Settings › Updates**):
+  the Host (**Settings › General**) and Viewer (**Settings › Updates**):
   - **Off** (`.regular`): default (stable) channel only. Even on an `-rc`
     build, waits for the next full release instead of offering further RCs.
   - **Until Next Full Release** (`.prereleaseOnce`): subscribes to `prerelease`
@@ -3610,8 +3611,8 @@ automatic checks.
   is open at a time (starting another closes it), a failed write drops the
   file, and a session's end closes what it left open.
 - **Unified Host-assembled diagnostics bundles** (`DiagnosticsBundleStore`,
-  `ZipArchive`, `HostStatusLog`, `WireCaps.diagnosticsBundle`): **Developer ›
-  Save Diagnostics Bundle** on the Host, **Help › Save Diagnostics Bundle on
+  `ZipArchive`, `HostStatusLog`, `WireCaps.diagnosticsBundle`): **Settings ›
+  Developer › Save diagnostics bundle** on the Host, **Help › Save Diagnostics Bundle on
   Host** on the Mac Viewer, and **Connection › Save Diagnostics on Mac** (or
   **Session › Save Diagnostics on Mac**) on the iPad Viewer assemble a single
   standard `.zip` archive in `~/Library/Logs/Glass Act/Diagnostics/` combining
@@ -3754,7 +3755,7 @@ hand-rolled JSON-RPC 2.0 over stdio) whose tools mirror computer use.
   and may not read the UI tree either (`refused`). That covers a person's
   viewer while its agent drives (AGENT_STATE active). Toggling `AGENT_STATE`
   never clears a host-imposed pause or resets accumulated active time within a
-  session — only resuming from the Host menu does.
+  session — only resuming at the Host (its menu or Settings › Sharing) does.
 - **Nothing before the handshake:** the session's policy is loaded before
   the Host's HELLO goes out, and the engine acts on input, clipboard, text,
   window, UI tree, AGENT_STATE, RESIZE, DISPLAY_SELECT, DISPLAY_SNAPSHOT_REQUEST,
@@ -3775,7 +3776,7 @@ hand-rolled JSON-RPC 2.0 over stdio) whose tools mirror computer use.
   querying it on `AXSecureTextField`, focused live secure-input elements, or any
   AX metadata error.
 - One UI tree read runs at a time; a request while one runs is dropped.
-- "Allow Agents to Control This Mac" is a global switch.
+- "Allow agents to control this Mac" (Settings › Agents) is a global switch.
 - Time limit: none, 15 min, 1 h (the default) or 4 h. When it runs out, agent
   input pauses until the user resumes it.
 - **The human wins:** agent input is refused for 2 s after local HID input.
