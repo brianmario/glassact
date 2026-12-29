@@ -1226,7 +1226,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     var maxPendingFrames: Int { inner.maxPendingFrames }
     var adaptiveEffortTier: Int { inner.adaptiveEffortTier }
     var isComputeOverloaded: Bool { inner.isComputeOverloaded }
-    var staysBehind: Bool { inner.staysBehind }
+    var recentFrameUS: Int { inner.recentFrameUS }
     var needsPostMotionRefine: Bool { inner.needsPostMotionRefine }
     var supportsInStreamLosslessSettle: Bool { inner.supportsInStreamLosslessSettle }
     var needsLosslessSettle: Bool { inner.needsLosslessSettle }

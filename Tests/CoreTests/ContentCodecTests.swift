@@ -8,16 +8,16 @@ import GlassActTestSupport
 @Suite struct ContentCodecTests {
     static let (gsc4, hevc) = (VideoCodec.gsc4, VideoCodec.hevc)
 
-    /// The mock under a real codec's id, saying it is behind when the test says so.
+    /// The mock under a real codec's id, with the frame cost the test gives it.
     final class ScriptedEncoder: VideoRegionEncoder {
-        final class Script { var behind = false, holds = false; var made: [UInt8] = [] }
+        final class Script { var frameUS = 8_000, holds = false; var made: [UInt8] = [] }
         let inner: MockVideoEncoder, script: Script
         init(_ codec: UInt8, _ script: Script) {
             (inner, self.script) = (MockVideoEncoder(codecID: codec), script)
             script.made.append(codec)
         }
         var codecID: UInt8 { inner.codecID }
-        var staysBehind: Bool { codecID == VideoCodec.gsc4 && script.behind }
+        var recentFrameUS: Int { codecID == VideoCodec.gsc4 ? script.frameUS : 0 }
         func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
             inner.start(width: width, height: height, onFrame: onFrame)
         }
@@ -46,6 +46,8 @@ import GlassActTestSupport
         let script = ScriptedEncoder.Script()
         let h: Harness
         var rng = SplitMix64(seed: 1228)
+        /// 94 ms away, and never seen carrying 20 Mbit/s.
+        var far = false
 
         /// A 640x384 region (60 tiles) on `GSC4`, on a link with room.
         init(smooth: Bool = true) {
@@ -70,6 +72,7 @@ import GlassActTestSupport
         func play(ms: Int, dense: Bool) {
             for _ in 0..<(ms * 60 / 1000) {
                 h.frame.fillRect(x: 0, y: 0, w: dense ? 512 : 64, h: dense ? 384 : 64, &rng)
+                if far { (h.host.srttUS, h.host.linkEstimate) = (94_000, LinkEstimate()) }
                 h.encodeFrame()
                 h.run(untilUS: h.now + 16_667)
             }
@@ -77,9 +80,9 @@ import GlassActTestSupport
 
         /// Dense motion `GSC4` can't keep up with, until the region is on HEVC.
         func fallBehind() {
-            script.behind = true
-            play(ms: 200, dense: true)
-            script.behind = false
+            script.frameUS = 24_000
+            play(ms: 1500, dense: true)
+            script.frameUS = 8_000
         }
         var codec: UInt8? { h.host.activeVideoCodec }
         var swaps: Int { h.host.stats.videoContentSwaps }
@@ -142,8 +145,8 @@ import GlassActTestSupport
         let s = Session()
         s.play(ms: 500, dense: true)
         s.h.run(untilUS: s.h.now + 300_000)
-        s.script.behind = true
-        s.h.run(untilUS: s.h.now + 300_000)
+        s.script.frameUS = 40_000
+        s.h.run(untilUS: s.h.now + 700_000)
         #expect(s.codec == Self.gsc4 && s.swaps == 0)
     }
 
@@ -151,7 +154,7 @@ import GlassActTestSupport
         for sharp in [false, true] {
             let s = Session(smooth: false)
             s.prefer(smooth: false, sharp: sharp)
-            s.script.behind = true
+            s.script.frameUS = 40_000
             s.play(ms: 1500, dense: true)
             #expect(s.codec == Self.gsc4 && s.swaps == 0)
         }
@@ -163,7 +166,9 @@ import GlassActTestSupport
         capped.h.host.rateLimit = .capped(bytesPerSecond: HostEngine.tandemMinLinkBytesPerSecond - 1)
         let noRoom = Session()
         noRoom.h.host.linkRoom = LinkRoomPolicy()
-        for s in [capped, noRoom] {
+        let far = Session()
+        far.far = true
+        for s in [capped, noRoom, far] {
             s.fallBehind()
             #expect(s.codec == Self.gsc4 && s.swaps == 0)
         }
@@ -176,6 +181,38 @@ import GlassActTestSupport
         s.prefer(smooth: false)
         s.play(ms: 1200, dense: true)
         #expect(s.codec == Self.gsc4 && s.swaps == 1, "by the codec upgrade")
+    }
+
+    /// The same cost a frame is too much at 60 captures a second and fine at 20; a film's 24 are
+    /// HEVC's only once each frame costs more than HEVC's.
+    @Test func theCaptureRateDecides() {
+        func swapsAfter(frameUS: Int, hz: UInt64, seconds: UInt64 = 3) -> UInt64? {
+            var p = ContentCodecPolicy()
+            for i in 0..<(hz * seconds) {
+                let now = 1_000_000 + i * 1_000_000 / hz
+                p.noteCapture(changedShare: 0.6, nowUS: now)
+                if p.wantsHEVC(frameUS: frameUS, nowUS: now) { return now - 1_000_000 }
+            }
+            return nil
+        }
+        #expect(swapsAfter(frameUS: 24_000, hz: 20) == nil, "photos")
+        #expect(swapsAfter(frameUS: 24_000, hz: 24) == nil)
+        #expect(swapsAfter(frameUS: 14_000, hz: 60) == nil, "scrolling")
+        #expect((1_000_000...1_400_000).contains(swapsAfter(frameUS: 24_000, hz: 60) ?? 0), "maps, video")
+        #expect((1_200_000...1_500_000).contains(swapsAfter(frameUS: 28_000, hz: 24) ?? 0), "a film")
+        #expect(swapsAfter(frameUS: 40_000, hz: 10) == nil)
+        #expect(swapsAfter(frameUS: 0, hz: 60) == nil, "not known yet")
+    }
+
+    /// A burst shorter than the hold doesn't move the region, however slow.
+    @Test func aBurstDoesNotSwap() {
+        var p = ContentCodecPolicy()
+        for i in 0..<240 as Range<UInt64> {
+            let now = 1_000_000 + i * 16_667
+            p.noteCapture(changedShare: 0.9, nowUS: now)
+            let wants = p.wantsHEVC(frameUS: i % 60 < 25 ? 60_000 : 6_000, nowUS: now)
+            #expect(!wants)
+        }
     }
 
     /// Back to back returns make the next stay longer; a long time on `GSC4` forgets that.

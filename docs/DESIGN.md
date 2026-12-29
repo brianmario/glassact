@@ -1861,11 +1861,14 @@ clear.
   `ContentCodecPolicy`): `GSC4` shows light changes and short bursts sooner,
   fast HEVC dense motion. A live region moves between them in place (a new
   VIDEO_START and sync frame, no dissolve).
-  - To HEVC once `GSC4` stays behind: its `GSCBacklog` sum is at its 300 ms
-    ceiling while the screen moves, about a second into a film or a map being
-    panned. Scrolling and photos don't get there.
+  - To HEVC after 0.5 s of motion that costs `GSC4` too much, by the median of
+    its last 32 frames: more than 1.1 s of encoding for the captures of one
+    second (it can't keep up), or more than 26 ms a frame, HEVC's own time at
+    5K, at 20 captures a second or more. The real capture rate matters: photos
+    paged at 20 a second suit `GSC4`, the same cost at 60 doesn't.
   - Only on a link with room (`LinkRoomPolicy`) that hasn't shown less than
-    20 Mbit/s: a sync frame mid-motion costs most on a thin link.
+    20 Mbit/s, and has shown that much unless its RTT is a LAN's (15 ms): a
+    sync frame mid-motion costs most on a thin link.
   - Back to `GSC4` after 1 s in which no capture changed over 20 % of the
     region's 64×64s, before a still region would dissolve. The sync frame is
     then out of the way of motion, and `GSC4` can sharpen the picture.
