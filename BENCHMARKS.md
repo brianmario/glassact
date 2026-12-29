@@ -390,7 +390,8 @@ the numbers and the reasoning.
 | 5K @ 120 Hz 2-region spatial tandem (`feat/5k-120fps-tandem`, `WireCaps.videoMultiRegion = 1 << 26`): top 22 tile rows VT HEVC + bottom 23 tile rows Glass Act Hybrid AV1, `VideoRegionEncoder.setTargetFrameRate` (`ExpectedFrameRate = 120` on VT + `minSuperblocks = 900` on Hybrid at `> 60 Hz`), 2-slot concurrent VT decode + single-pass Metal compositor, LAN-RTT cold-start gate | kept (horizontal 22/23 split; `GLASSACT_NO_TANDEM=1` opt-out; 60 Hz & 2 Mbit/s thin links unchanged) | M4 Pro 5K `pace` @ 120 Hz (idle load 1.7–2.4): `movie` sRGB solo `57.3` HEVC / `60.7` Hybrid → **`112.0` (180 f) / `118.7` fps (540 f, 4.5 s)** (`HEVC 119.1`, `Hybrid 118.7`, p50 `20.9 / 17.6 ms`, `1.42 ms` tick, 0 late); `movie` HDR10 solo `56.7 / 66.0` → **`109.3` (180 f) / `111.6` fps (540 f)** (`43.2 KB/f`); `video` HDR10 solo `54.0 / 54.7` → **`110.0` fps** (`70.8 KB/f`); warm back-to-back matrix (load 3.4–8.9): `movie` sRGB `49.3 / 61.3 → 91.3–98.2 fps`, HDR10 `51.3 / 60.7 → 94.0–98.4 fps`, `video` sRGB `50.7 / 51.3 → 95.3 fps` (−18 % B), `video` HDR10 `52.0 / 54.0 → 97.3 fps`; 5K `replay --capture-hz 120 --present-frames 120`: Host enc p50 **23.5 / 31.9 → 18.5 ms** (sRGB), **33.1 → 20.3 ms** (HDR10), 2-slot `native VT + Metal` **`4.310 ms`** sRGB (**4.05×** vs BGRA IOSurface `17.461 ms`, render `0.904 ms`) / **`4.561 ms`** HDR10 (**3.18×** vs `14.492 ms`), all faulted goldens byte-exact (`PSNR 43.50 dB`, `SSIM 0.9818`), 2 Mbit/s thin-link bit-identical to `--no-tandem` | [entry](#5k--120-hz-spatial-tandem-concurrent-vt-hevc--hybrid-av1-and-2-slot-metal-compositing-2026-12-14) |
 | HEVC `ExpectedFrameRate = 120` + `PrioritizeEncodingSpeedOverQuality` only under Prefer Smooth Motion (`setLatencyPriority`), off otherwise | kept (was: the rate alone for every 120 Hz Viewer) | M4 Pro full 5K 60 Hz p50 38 → 27 ms with both; the rate alone cost `scroll-win` 42.5 → 40.4 dB, `ide` 46.7 → 45.2 dB (+12 % bytes), `typing-cc` 42.9 → 39.8 dB (+35 %); `movie` unchanged | [entry](#hevc-quality-or-latency-the-120-hz-hint-cost-143-db-2026-12-25) |
 | `GSC4` with Prefer Smooth Motion: at most 2 frames waiting while the encoder is behind (`GSCBacklog`), 3 otherwise | kept | M4 Pro 5K 60 Hz `video` p50 66 → 40 ms at the same 39 fps; the other five traces unchanged | [entry](#prefer-smooth-motion-a-shorter-gsc4-queue-while-behind-2026-12-28) |
-| Codec by content with Prefer Smooth Motion: a live region goes `GSC4` → fast HEVC when `GSC4`'s frames cost too much at the real capture rate, and back after 1 s of calm | kept | M4 Pro 5K, while on HEVC: `video` encode + decode p50 40 → 35 ms, SSIM 0.82 → 0.975, `maps` encode p95 42 → 27–37 ms, `movie` encode + decode p50 46 → 36 ms; +12–31 % bytes over the recording; `ide`, `scroll-win`, `photos` and links under 20 Mbit/s don't switch | [entry](#prefer-smooth-motion-codec-by-content-2026-12-29) |
+| Codec by content with Prefer Smooth Motion: a live region goes `GSC4` → fast HEVC when `GSC4`'s frames cost too much at the real capture rate, and back after 1 s of calm | kept | M4 Pro 5K, while on HEVC: SSIM `video` 0.82 → 0.95, `movie` 0.96 → 0.98; decode p50 `video` 15–22 → 9 ms, `movie` 17–19 → 9; encode p50 level, `maps` 22 → 27 ms; bytes over the recording `maps` +21–25 %, `movie` −2 to −6 %, `video` −5 to −10 %. Real-time 60 Hz: `GSC4` 38–41 fps, HEVC 59. Costs 4–8 % of frames on 30–60 Mbit/s links | [entry](#prefer-smooth-motion-codec-by-content-2026-12-29) |
+| HEVC's frame-QP ceiling there: 38 instead of 34 (42 and 51 rejected) | kept | `video` 105.7 → 75.5 MB, SSIM 0.952 → 0.935; 42: 59.5 MB, 0.904 | [entry](#prefer-smooth-motion-codec-by-content-2026-12-29) |
 | The same, switching when `GSCBacklog`'s sum reaches 300 ms | rejected | counts every frame against 60 Hz: `photos`, at ~20 captures a second, switched 4 times: encode p50 +8–10 ms, +35 % bytes | [entry](#prefer-smooth-motion-codec-by-content-2026-12-29) |
 | The same, by the share of the screen that changes | rejected | `photos` (59 % changed) suits `GSC4`, `maps` (53 %) suits HEVC | [entry](#prefer-smooth-motion-codec-by-content-2026-12-29) |
 | The same limit of 2 all the time | rejected | `photos` 53.5–54.0 → 48.3–50.0 fps, `scroll-win` 57.2 → 56.0 | [entry](#prefer-smooth-motion-a-shorter-gsc4-queue-while-behind-2026-12-28) |
@@ -510,38 +511,76 @@ between them in place (`HostEngine.followContentCodec`, `ContentCodecPolicy`, §
 `photos` is captured about 20 times a second and `movie` 24, so `photos` looked behind when it wasn't and
 switched in 4 of 5 runs. The rule kept takes the median of `GSC4`'s last 32 inter frames and the captures of the last
 second: over 1.1 s of encoding a second (it can't keep up), or over 26 ms a frame at 20 captures or more
-(HEVC's own time at 5K), for 0.5 s. From the per-frame logs of three runs each, the first is at most 0.56 on `photos`
+(HEVC's own time at 5K), for 0.5 s. From the per-frame logs of three runs each on a quiet Mac, the first is at most 0.56 on `photos`
 and 1.8–2.1 on `maps`, 1.6 on `video`. `movie` never can't keep up; the second rule moves it.
 
 **When to come back.** After 1 s in which no capture changed over 20 % of the region. Over 14 whole
 recordings, 0.7 s made `maps` switch 8–9 times in 30 s, and 1 s 4–5.
 
 M4 Pro, 5K, `replay --mode loop --video gsc4-hybrid-hevc --decoder metal --prefer-smoothness`, against the
-same with `--no-codec-upgrade` (off), three rounds in alternating order, load average under 6 before every run
-(2.1–5.9). The time on HEVC, against the same captures in the off run (p50, or p50 / p95, ms):
+same with `--no-codec-upgrade` (off), five rounds in alternating order (the last two with the final link
+rules, which these unlimited runs don't reach), load average 1.1–6.0 before every run. The time on HEVC,
+against the same captures in the off run (range of the rounds' p50, or p50 / p95, ms):
 
 | | on HEVC | encode, `GSC4` | encode, HEVC | decode, `GSC4` → HEVC | KB a frame | SSIM |
 |---|---|---|---|---|---|---|
-| `video` | 11.4 s | 25.6 / 28.1–28.5 | 26.1–26.7 / 26.8–35.3 | 14.8 → 8.6 | 65 → 118 | 0.821 → 0.975 |
-| `movie` | 24–25 s | 27.0–27.5 / 51.3–51.7 | 26.8–27.2 / 27.1–49.0 | 19 → 8.7 | 107 → 127 | 0.965 → 0.989 |
-| `maps` (longer stay) | 13.1 s | 22.3–22.6 / 40.7–42.4 | 26.2–27.0 / 26.7–36.6 | 6.4 → 8.8 | 30 → 41 | 0.993 → 0.996 |
+| `video` | 11.3–11.4 s | 25.6–26.9 / 28.1–31.2 | 25.8–26.4 / 26.3–35.3 | 14.7–22.0 → 8.5–8.9 | 65 (110 once) → 71 | 0.80–0.82 → 0.952 |
+| `movie` | 24.5–26.2 s | 27.1–30.7 / 50.8–64.4 | 26.9–28.3 / 31.0–50.4 | 16.5–19.3 → 8.6–9.2 | 106–107 → 103–105 | 0.956–0.965 → 0.983 |
+| `maps`, first stay | 13.1 s | 22.2–22.7 / 41.3–41.8 | 26.7–27.1 / 36.4–37.0 | 6.4–6.6 → 8.9–9.0 | 30 → 41 | 0.993 → 0.996 |
+| `maps`, second stay | 1.0–2.4 s | 7.2–16.0 / 12.4–35.1 | 26.2–26.5 / 26.7–27.8 | 2.6–3.7 → 8.7–9.1 | 4–37 → 21–52 | 0.953–0.957 → 0.995 |
 
-- **This understates the gain on `maps` and `video`.** The loop waits for each encode before the next
-  capture, so nothing queues. In real time `GSC4` can't take every capture there: at 60 Hz (`pace`, 2026-12-28)
-  it gave 38–41 fps at 39–42 ms p50, with the shorter queue, and HEVC 59 fps at 27–30 ms.
-- **On `maps` the loop's median encode is 4 ms worse**, and 7 ms over the whole recording (18.5–19.6 → 26.0–26.5),
-  since HEVC takes the same time for its light frames.
-- **Bytes over the whole recording:** `maps` +24 %, `movie` +12–15 %, `video` +26–32 %, for the higher SSIM.
-  `video` sends 44 Mbit/s against 33 with no link limit.
-- `ide`, `photos` and `scroll-win` never switched; bytes within the spread of the off runs.
-- **Links:** the movie at 3 and 12 Mbit/s, 30–40 ms away, and at 12 Mbit/s, 1–3 ms away: no switches, and at 12 Mbit/s the same
-  bytes and latency as off. The first rule switched at 12 Mbit/s 30–40 ms away, before the link had been
-  measured (frames 299 → 273): a far link now has to have carried 20 Mbit/s first (`linkProvenOrNear`).
-- Every run: one region, no undecodable frame, and the settled canvas byte-identical.
-- The first rule put `movie` on HEVC 3–4 s earlier, and HEVC then took 22 ms and 96 KB a frame to the end, not 27 ms and
-  127 KB, at the same SSIM. Why isn't known.
+- **The median encode doesn't gain.** It is level on `video` and `movie`, 4–5 ms worse on `maps`' first stay and
+  10–19 ms worse on its short second one, which is light enough for `GSC4`. Over the whole `maps` recording it
+  goes 18.4–19.3 → 26.3–26.6 ms. The gains are decode on `video` and `movie`, p95 on `maps` and `movie`, and SSIM.
+- **The loop understates the gain in frame rate.** It waits for each encode before the next capture, so
+  nothing queues. In real time `GSC4` can't take every capture of `maps` or `video`: at 60 Hz (`pace`, 2026-12-28) it
+  gave 38–41 fps at 39–42 ms p50, with the shorter queue, and HEVC 59 fps at 27–30 ms.
+- **Bytes over the whole recording:** `maps` +21–25 %, `movie` −2 to −6 %, `video` −5 to −10 % (−33 % against the one
+  off run of 113 MB; replay isn't deterministic).
+- **`ide` and `scroll-win` never switched. `photos` did in one round of five**, the busiest (load 5.0 before, 15.9
+  after): `GSC4`'s median was 29 ms before the switch, against 15–19 ms in the runs checked that stayed. It gained nothing
+  there: encode p50 25.1 against 13.5 ms over the recording, +14 % bytes. A busy GPU can set the rule off.
+- **What a switch costs**, the new stream's first frame: to HEVC 49–58 ms of encode, 12–40 ms of decode,
+  205–565 KB. Back to `GSC4` 92–313 ms, 69–165 ms and 0.5–2.6 MB, after 1 s of calm. One return on `video` took
+  4.3 s to encode, waiting for the encoder's output; 12 repeats of that stretch took 97–247 ms. Not
+  explained; another program using the GPU is a guess.
+- Every run: no undecodable frame, and the settled canvas byte-identical.
 
-Not measured: a live session, 120 Hz, other Macs.
+**The frame-QP ceiling on HEVC: 38, not 34.** One run each, whole recording, MB and SSIM:
+
+| | 34 | **38** | 42 | 51 |
+|---|---|---|---|---|
+| `video` | 105.7, 0.952 | **75.5, 0.935** | 59.5, 0.904 | 57.9, 0.897 |
+| `movie` | 92.0, 0.980 | **79.4, 0.977** | 78.6, 0.972 | 78.5, 0.958 |
+| `maps` | 31.5, 0.995 | **31.5, 0.995** | 31.5, 0.995 | 31.8, 0.995 |
+
+At 34 `video` took 117 KB a frame, against `GSC4`'s 65. 42 saves more on `video`, for more of the SSIM. Encode time
+is the same at all four.
+
+**Links.** The first 500 frames of `video`, 500 ms of buffer, two rounds; near is 1–3 ms away, far 30–40 ms. Off → on:
+
+| | frames | glass-to-glass p50 / p95, ms | SSIM |
+|---|---|---|---|
+| near, 30 Mbit/s | 385–403 → 370 | 44–54 / 447–449 → 46 / 603 | 0.848 → 0.904 |
+| near, 45 | 494 → 464 | 15 / 171 → 20 / 179 | 0.822 → 0.908 |
+| far, 45 | 340 → 345 | 53 / 316 → 54 / 326 | 0.849 → 0.858 |
+| near, 60 | 505 → 484 | 12 / 117 → 15 / 127 | 0.827 → 0.914 |
+| far, 60 | 505 → 473 | 44 / 150 → 48 / 165 | 0.827 → 0.914 |
+| near, 100 | 514 → 512 | 8 / 70 → 9 / 68 | 0.835 → 0.923 |
+| far, 100 | 514 → 512 | 41 / 101 → 42 / 101 | 0.835 → 0.923 |
+
+- **Below 100 Mbit/s HEVC still costs frames**, 4–8 %, and up to 5 ms at p50, for the sharper picture. In this loop
+  `GSC4` isn't held to real time, as above.
+- **HEVC keeps `GSC4`'s 40 Mbit/s send ceiling** (`updateVideoRateBounds`). At the 20 Mbit/s of other 4:2:0 streams it
+  got 421 frames near at 45 Mbit/s, 481 near at 60, and 301–308 far at 60.
+- **A link measured under 40 Mbit/s stays on `GSC4`.** That doesn't catch the near 30 Mbit/s link, which still switches and loses
+  frames: the video rate read its own 40 Mbit/s ceiling at the switch. Far at 30, it didn't switch.
+- At 3 and 12 Mbit/s, near and far (`movie`; `video` at 12), three rounds: no switches. The first rule switched at 12
+  Mbit/s 30–40 ms away, before the link had been measured (frames 299 → 273): a far link now has to have carried 20
+  Mbit/s first (`linkProvenOrNear`).
+
+Not measured: a live session, 120 Hz, other Macs. Not known: why `movie` under the first rule, on HEVC 3–4 s earlier, took
+22 ms and 96 KB a frame to the end at the same SSIM; no frame-QP ceiling from 34 to 51 does that.
 
 ### Prefer Smooth Motion: a shorter `GSC4` queue while behind (2026-12-28)
 
