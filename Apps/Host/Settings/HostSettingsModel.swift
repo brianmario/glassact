@@ -171,11 +171,6 @@ final class HostSettingsModel {
         refresh()
     }
 
-    func forgetAll() {
-        controller?.forgetApprovedViewers()
-        refresh()
-    }
-
     func setAgentsMayControl(_ on: Bool) {
         agentsMayControl = on
         guard let controller else { return }

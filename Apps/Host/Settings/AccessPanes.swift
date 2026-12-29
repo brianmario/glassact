@@ -38,12 +38,7 @@ struct ViewersPane: View {
             } header: {
                 Text("Approved Viewers")
             } footer: {
-                if !model.entries.isEmpty {
-                    HStack {
-                        Spacer()
-                        Button("Forget All…") { editing.forgettingAll = true }
-                    }
-                }
+                ForgetAllButton(entries: model.viewers, editing: $editing)
             }
 
             Section {
@@ -89,7 +84,11 @@ struct AgentsPane: View {
             } header: {
                 Text("Approved Agents")
             } footer: {
-                Text("Agents are programs that use this Mac on their own. They never get its password.").settingsFooter()
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Agents are programs that use this Mac on their own. They never get its password.")
+                        .settingsFooter()
+                    ForgetAllButton(entries: model.agents, editing: $editing)
+                }
             }
 
             Section {
@@ -121,7 +120,22 @@ struct ApprovalEditing {
     var renaming: AuthorizedViewers.Entry?
     var newName = ""
     var forgetting: AuthorizedViewers.Entry?
-    var forgettingAll = false
+    /// Everyone a pane lists, when asked to forget them all.
+    var forgettingAll: [AuthorizedViewers.Entry] = []
+}
+
+private struct ForgetAllButton: View {
+    let entries: [AuthorizedViewers.Entry]
+    @Binding var editing: ApprovalEditing
+
+    var body: some View {
+        if entries.count > 1 {
+            HStack {
+                Spacer()
+                Button("Forget All…") { editing.forgettingAll = entries }
+            }
+        }
+    }
 }
 
 private struct ApprovalDialogs: ViewModifier {
@@ -150,9 +164,12 @@ private struct ApprovalDialogs: ViewModifier {
                                     : "It will need approval again the next time it connects.")
                      + (entry.fingerprint == model.connected ? " It’s connected now and will be disconnected." : ""))
             }
-            .confirmationDialog("Forget all approved viewers and agents?", isPresented: $editing.forgettingAll) {
-                Button("Forget All", role: .destructive, action: model.forgetAll)
-            } message: {
+            .confirmationDialog("Forget all approved \(editing.forgettingAll.first?.isAgent == true ? "agents" : "viewers")?",
+                                isPresented: Binding(get: { !editing.forgettingAll.isEmpty },
+                                                     set: { if !$0 { editing.forgettingAll = [] } }),
+                                presenting: editing.forgettingAll) { entries in
+                Button("Forget All", role: .destructive) { entries.forEach(model.forget) }
+            } message: { _ in
                 Text("Each will need approval again the next time it connects. One that’s connected now "
                      + "is disconnected.")
             }

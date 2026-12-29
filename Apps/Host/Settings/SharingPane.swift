@@ -62,7 +62,7 @@ struct SharingPane: View {
                         .disabled(model.isCapturing)
                 } label: {
                     SettingsLabel(model.choseDisplay ? "Chosen display" : "Main display",
-                                  model.isCapturing ? "You can choose another once the viewer disconnects."
+                                  model.isCapturing ? "You can choose another once sharing or recording stops."
                                                     : "What a viewer sees when it connects.")
                 }
             } header: {

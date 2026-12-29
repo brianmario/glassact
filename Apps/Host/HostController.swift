@@ -543,19 +543,6 @@ final class HostController: NSObject, SCContentSharingPickerObserver, @unchecked
         approvalsChanged()
     }
 
-    func forgetApprovedViewers() {
-        do {
-            try authorizedViewers.removeAll()
-        } catch {
-            onStatus("couldn't clear approvals: \(error.localizedDescription)")
-            return
-        }
-        deniedThisRun.removeAll()
-        disconnectViewer(status: "forgetting the connected viewer")
-        onStatus("approved viewers forgotten")
-        approvalsChanged()
-    }
-
     // MARK: - Display picker UI (`SCContentSharingPicker`)
 
     /// Main thread: a display was picked since launch, instead of the main one.

@@ -122,8 +122,8 @@ enum HostSettingsGallery {
 
     private static func sample(_ scene: Scene) -> HostSettingsModel {
         let model = HostSettingsModel(controller: nil, permissions: .sample(granted: scene != .attention))
-        model.computerName = "Studio"
-        model.address = "studio.local"
+        model.computerName = "Example Mac"
+        model.address = "example-mac.local"
         model.fingerprint = String(repeating: "5e1a", count: 16)
         model.opensAtLogin = true
         model.updatesEnabled = true
@@ -146,7 +146,7 @@ enum HostSettingsGallery {
         case .ready:
             model.status = HostStatus(activity: .ready, symbol: "rectangle.on.rectangle", tint: .controlAccentColor,
                                       title: "Ready to Share",
-                                      subtitle: "Viewers nearby can connect to “Studio” · nothing is recorded until one does")
+                                      subtitle: "Viewers nearby can connect to “Example Mac” · nothing is recorded until one does")
         case .sharing:
             (model.hasViewer, model.isCapturing, model.connected) = (true, true, laptop.fingerprint)
             model.status = HostStatus(activity: .sharing, symbol: "rectangle.fill.on.rectangle.fill", tint: .systemGreen,
@@ -163,7 +163,7 @@ enum HostSettingsGallery {
             model.agentsMayControl = false
             model.crashNoticeTitle = "Glass Act Host quit unexpectedly yesterday."
             model.status = HostStatus(activity: .ready, symbol: "rectangle.on.rectangle", tint: .controlAccentColor,
-                                      title: "Ready to Share", subtitle: "Viewers can connect to studio.local")
+                                      title: "Ready to Share", subtitle: "Viewers can connect to example-mac.local")
         }
         return model
     }
