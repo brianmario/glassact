@@ -1254,7 +1254,9 @@ first negotiated codec whose encoder starts; START carries its id.
   pipelining that overlaps frame $N$'s CPU `StripWorkerPool` rANS serialization
   with frame $N+1$'s GPU compute command buffers (a slot is reserved from before
   its frame is prepared until that frame's rANS stage is over, so frame $N+2$
-  waits rather than overwrite a frame still queued; plus dynamic `pal_pool_cap`
+  waits rather than overwrite a frame still queued; if that stage fails, the frame and
+  any already prepared from it are delivered empty, and the next one is a key frame,
+  because the encoder's reference holds a picture the Viewer never got; plus dynamic `pal_pool_cap`
   sizing and wrap-safe `bump_alloc_*` pool guards), and pools its `GGSCMetalEncoder`
   (`MetalEncoderSession::reset`, `< 10 µs`, zero allocations per `INV-7`) plus its
   3-slot page-aligned input ring across region dissolves and Rung 1 restarts at

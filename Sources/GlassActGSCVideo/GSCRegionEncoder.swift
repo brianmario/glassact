@@ -335,6 +335,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public var enablePatchCache = true
     /// Optional per-frame telemetry hook invoked on the encoder worker queue.
     public var onWritten: (@Sendable (FrameStats) -> Void)?
+    /// Package test hook, set before `start`: true fails the rANS stage of that frame (1 = the first).
+    package var failsRansForTesting: (@Sendable (UInt64) -> Bool)?
 
     /// How long an idle pooled `GGSCMetalEncoder` + 3-slot ring stays warm across region dissolves
     /// before automatic background release (matches `HybridRegionEncoder.Shared.idleTrimAfter`).
@@ -661,7 +663,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 return
             }
 
-            let forceKey = forceSync || ctx.streamNeedsKey
+            let forceKey = forceSync || ctx.needsKey
             let settleCap64 = max(1, sbTotal64 / 24)
             let qChosen: Int
             let hadChangedMap: Bool
@@ -804,6 +806,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
             ctx.streamNeedsKey = false
             let isKey = prepInfo.is_key != 0
+            if isKey { ctx.lastKeyFrameID = newID }
+            let keyFrameID = ctx.lastKeyFrameID
             let actualCoded64 = prepInfo.sb_total > 0
                 ? (Int(prepInfo.sb_changed) * sbTotal64 + Int(prepInfo.sb_total) - 1) / Int(prepInfo.sb_total)
                 : sbTotal64
@@ -845,7 +849,12 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     )
                 }
                 let finalPayload = payload
-                guard ransOK != 0, !finalPayload.isEmpty else {
+                let written = ransOK != 0 && !finalPayload.isEmpty
+                    && self?.failsRansForTesting?(newID) != true
+                if !written { ctx.lostFrameID.store(newID, ordering: .sequentiallyConsistent) }
+                // The encoder's reference already holds a frame lost here, and the Viewer's never will:
+                // whatever was prepared from it is lost with it, up to the next key frame.
+                guard written, isKey || !ctx.lostFrame(since: keyFrameID) else {
                     if let self {
                         self.rateLock.withLock {
                             if !bypassedRateControl { self.rate.failed() }
@@ -1035,7 +1044,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         guard ctx.encoderLock.try() else { return false }
         defer { ctx.encoderLock.unlock() }
         guard !ctx.cancelled.load(ordering: .relaxed),
-              !ctx.streamNeedsKey,
+              !ctx.needsKey,
               let enc = ctx.encoder
         else { return false }
         var gpuS = 0.0
@@ -2003,12 +2012,25 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let encoderLock = NSLock()
         private(set) var encoder: OpaquePointer?
         var streamNeedsKey = true
+        /// The last key frame prepared, as its frame ID.
+        var lastKeyFrameID: UInt64 = 0
+        /// The last frame whose rANS stage failed (0 = none). Atomic, because the rANS queue can't take
+        /// `encoderLock`: its holder may be waiting for that queue to free a slot.
+        let lostFrameID = Atomic<UInt64>(0)
+        /// Under `encoderLock`: the next frame can't predict from the reference, since the Viewer lacks it.
+        var needsKey: Bool { streamNeedsKey || lostFrame(since: lastKeyFrameID) }
         var nextRansSlot: UInt32 = 0
         /// One per rANS token slot: taken before a frame is prepared into it, given back once that
         /// frame's rANS stage is over. The slot's own mutex doesn't hold it in between, so a frame
         /// waiting for the rANS queue would be overwritten by the one after next. Never waited on
         /// from the rANS queue.
         let ransSlotFree = [DispatchSemaphore(value: 1), DispatchSemaphore(value: 1)]
+
+        /// Whether the key frame `id`, or a frame predicted from it, was lost.
+        func lostFrame(since id: UInt64) -> Bool {
+            let lost = lostFrameID.load(ordering: .sequentiallyConsistent)
+            return lost != 0 && lost >= id
+        }
 
         private let ringLock = NSLock()
         private var slots: [RingSlot]
