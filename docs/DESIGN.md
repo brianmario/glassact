@@ -1192,6 +1192,12 @@ first negotiated codec whose encoder starts; START carries its id.
   and 32-lane `packed_lut` rANS. `Metal.framework` is resolved dynamically via
   `dlopen`/`dlsym` inside `rust/gpu-codec` so `libglassact_rust.a` introduces
   zero static `_MTL*` symbols into `HostNetworkService.xpc`.
+  **Shader loops have one exit:** in `gsc4_encode.metal`, a loop with barriers or
+  SIMD ops that a block's commit depends on ends only by its own condition, never
+  by `break` or `return`; on an M5 Ultra, half the threads leaving a loop with a
+  second exit skip the code after it. Before writing a block's tokens the encoder
+  checks that its decision is one this frame can have (`DecisionLimits`); if any
+  isn't, the frame isn't sent, and the next one is a key frame.
   `GSCRegionEncoder` runs on all `Apple7+` Apple-silicon Macs (M1+) using strictly
   32-bit `atomic_uint` Metal atomics (including 32-bit coordinate-ordered
   `ref_hash_tables`, `28 MiB` across 7 DPB slots), pairs 26 core BGRA compute

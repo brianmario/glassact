@@ -1067,6 +1067,12 @@ pub struct MetalEncoderSession {
     lossless_max_wake_sbs: u32,
     lossless_wake_cursor: usize,
     last_sb_non_exact: u32,
+    /// Blocks the last frame's GPU passes left without a valid decision (none, unless the GPU faulted).
+    bad_blocks: usize,
+    /// Tests: what the next frame's first superblock holds instead of its decision, as a faulting
+    /// GPU leaves it.
+    #[cfg(test)]
+    next_stale_decision: Option<GpuSb32Dec>,
     frame_index: usize,
 
     // Persistent unified-memory GPU buffers (zero steady-state allocs)
@@ -1225,6 +1231,9 @@ impl MetalEncoderSession {
             lossless_max_wake_sbs: 0,
             lossless_wake_cursor: 0,
             last_sb_non_exact: 0,
+            bad_blocks: 0,
+            #[cfg(test)]
+            next_stale_decision: None,
             frame_index: 0,
             sync_slot: MetalRansSlot::new(),
             sync_rans_scratch: RansPayloadScratch::new(),
@@ -2749,6 +2758,10 @@ impl MetalEncoderSession {
             refresh_mask |= 1u8 << GOLDEN_REF;
         }
         let global_mvs = &global_mvs_buf[..global_mvs_len];
+        #[cfg(test)]
+        if let Some(stale) = self.next_stale_decision.take() {
+            self.sb32_dec.as_mut_slice::<GpuSb32Dec>(1)[0] = stale;
+        }
 
         let breakdown = if let Some(slot_lock) = async_slot {
             let mut slot = slot_lock
@@ -2786,14 +2799,24 @@ impl MetalEncoderSession {
                 global_mvs,
                 compute_breakdown,
             );
-            let pool = &mut self.strip_pool;
-            sync_slot.finish_with(&mut self.sync_rans_scratch, |n, ctx, f| {
-                pool.dispatch(n, ctx, f)
-            });
+            if self.bad_blocks == 0 {
+                let pool = &mut self.strip_pool;
+                sync_slot.finish_with(&mut self.sync_rans_scratch, |n, ctx, f| {
+                    pool.dispatch(n, ctx, f)
+                });
+            }
             self.sync_slot = sync_slot;
             bd
         };
         let cpu_serialize_s = t_ser.elapsed().as_secs_f64();
+        // Fail the frame before the patch cache and references take it: the caller starts over on a
+        // key frame, which resets both.
+        if self.bad_blocks > 0 {
+            return Err(format!(
+                "GPU left {} blocks without a valid decision",
+                self.bad_blocks
+            ));
+        }
 
         // Deterministic end-of-frame PatchCache update (exact mirror of DecoderSession!)
         let t_cache = Instant::now();
@@ -3542,6 +3565,7 @@ impl MetalEncoderSession {
         slot.tree_rows_used = 0;
         slot.coarse_rows_used = 0;
         slot.static_done = false;
+        self.bad_blocks = 0;
 
         let mut breakdown = FrameModeBreakdown {
             global_mvs: if compute_breakdown {
@@ -3652,6 +3676,13 @@ impl MetalEncoderSession {
         //    granularity eliminates middle-of-screen window/photo load imbalance while preserving
         //    100% deterministic row order `0..sb64_rows`.
         let has_globals = !global_mvs.is_empty();
+        let limits = DecisionLimits {
+            is_key,
+            has_coarse,
+            global_mvs: global_mvs.len(),
+            cache_slots: self.cache.count,
+            coeffs: coeffs.len(),
+        };
         let par_tree =
             (has_coarse || coeff_cursor >= 4_096 || sb_changed_count >= 256) && sb64_rows >= 4;
         if par_tree {
@@ -3675,6 +3706,7 @@ impl MetalEncoderSession {
             }
             .min(sb64_rows);
             let next_row = AtomicUsize::new(0);
+            let bad_blocks = AtomicUsize::new(0);
             let mut strip_counts = [[0u64; TOTAL_FLAT_SYMS]; MAX_STRIP_THREADS];
             let mut strip_bds: [FrameModeBreakdown; MAX_STRIP_THREADS] =
                 std::array::from_fn(|_| FrameModeBreakdown::default());
@@ -3684,6 +3716,7 @@ impl MetalEncoderSession {
 
             struct TreeStealCtx<'a> {
                 next_row: &'a AtomicUsize,
+                bad_blocks: &'a AtomicUsize,
                 sb64_rows: usize,
                 sb64_cols: usize,
                 sb_cols: usize,
@@ -3695,6 +3728,7 @@ impl MetalEncoderSession {
                 bh: usize,
                 has_coarse: bool,
                 has_globals: bool,
+                limits: DecisionLimits,
                 enable_patch_cache: bool,
                 sb32s: &'a [GpuSb32Dec],
                 mb16s: &'a [GpuMb16Dec],
@@ -3739,7 +3773,7 @@ impl MetalEncoderSession {
                         syms: &mut local_syms,
                         counts: local_cnts,
                     };
-                    emit_sb64_row_range(
+                    let bad = emit_sb64_row_range(
                         r,
                         r + 1,
                         ctx.sb64_cols,
@@ -3751,6 +3785,7 @@ impl MetalEncoderSession {
                         ctx.bh,
                         ctx.has_coarse,
                         ctx.has_globals,
+                        ctx.limits,
                         ctx.sb32s,
                         ctx.mb16s,
                         ctx.b8s,
@@ -3762,6 +3797,9 @@ impl MetalEncoderSession {
                         &mut local_ins,
                         local_keep,
                     );
+                    if bad > 0 {
+                        ctx.bad_blocks.fetch_add(bad, Ordering::Relaxed);
+                    }
                     if ctx.enable_patch_cache && local_ins.len() > 1 {
                         local_ins.sort_unstable_by_key(|&(x, y)| (y, x));
                     }
@@ -3781,6 +3819,7 @@ impl MetalEncoderSession {
 
             let task_ctx = TreeStealCtx {
                 next_row: &next_row,
+                bad_blocks: &bad_blocks,
                 sb64_rows,
                 sb64_cols,
                 sb_cols,
@@ -3792,6 +3831,7 @@ impl MetalEncoderSession {
                 bh,
                 has_coarse,
                 has_globals,
+                limits,
                 enable_patch_cache: self.config.enable_patch_cache,
                 sb32s,
                 mb16s,
@@ -3811,6 +3851,7 @@ impl MetalEncoderSession {
                 (&task_ctx as *const TreeStealCtx<'_>).cast(),
                 run_tree_worker,
             );
+            self.bad_blocks = bad_blocks.into_inner();
 
             if self.config.enable_patch_cache {
                 for r in 0..sb64_rows {
@@ -3851,7 +3892,7 @@ impl MetalEncoderSession {
                 syms: &mut slot.row_syms[0],
                 counts: &mut self.flat_counts,
             };
-            emit_sb64_row_range(
+            self.bad_blocks = emit_sb64_row_range(
                 0,
                 sb64_rows,
                 sb64_cols,
@@ -3863,6 +3904,7 @@ impl MetalEncoderSession {
                 bh,
                 true,
                 has_globals,
+                limits,
                 sb32s,
                 mb16s,
                 b8s,
@@ -3879,7 +3921,7 @@ impl MetalEncoderSession {
                 syms: &mut slot.flat_syms,
                 counts: &mut self.flat_counts,
             };
-            emit_sb64_row_range(
+            self.bad_blocks = emit_sb64_row_range(
                 0,
                 sb64_rows,
                 sb64_cols,
@@ -3891,6 +3933,7 @@ impl MetalEncoderSession {
                 bh,
                 false,
                 has_globals,
+                limits,
                 sb32s,
                 mb16s,
                 b8s,
@@ -4269,6 +4312,115 @@ fn mark_coarse_halo_rect(
     }
 }
 
+/// What a frame's GPU decisions may hold. A GPU that skipped a block's commit leaves an earlier
+/// frame's decision there, which can name a reference this frame doesn't have: the Viewer would
+/// reject the frame, or indexing with it would panic.
+#[derive(Clone, Copy)]
+struct DecisionLimits {
+    is_key: bool,
+    has_coarse: bool,
+    global_mvs: usize,
+    cache_slots: usize,
+    coeffs: usize,
+}
+
+impl DecisionLimits {
+    fn reference(&self, base: u8) -> bool {
+        !self.is_key && (base == 15 || (base as usize) < self.global_mvs)
+    }
+
+    fn intra(&self, mode: u8, odd8: bool) -> bool {
+        if self.has_coarse {
+            mode < if odd8 { 12 } else { 6 }
+        } else {
+            (6..12).contains(&mode)
+        }
+    }
+
+    fn coeffs(&self, off: i32, n: usize) -> bool {
+        off < 0 || off as usize + n * n <= self.coeffs
+    }
+
+    fn resid(&self, n: usize, intra: bool, tx: u8, chroma: u8, [y, co, cg]: [i32; 3]) -> bool {
+        let c = if chroma == ChromaMode::Sub420 as u8 {
+            n / 2
+        } else {
+            n
+        };
+        tx < if intra { 6 } else { 4 }
+            && ChromaMode::from_u8(chroma).is_ok()
+            && self.coeffs(y, n)
+            && self.coeffs(co, c)
+            && self.coeffs(cg, c)
+    }
+
+    fn sb32(&self, d: &GpuSb32Dec) -> bool {
+        let resid = |intra| {
+            self.resid(
+                32,
+                intra,
+                d.tx_y,
+                d.chroma_mode,
+                [d.off_y, d.off_co, d.off_cg],
+            )
+        };
+        match d.kind {
+            SB32_SOLID | SB32_SPLIT16 => true,
+            SB32_SKIP_ZERO | SB32_SKIP_GOLDEN => !self.is_key,
+            SB32_GLOBAL_SKIP => !self.is_key && (d.param as usize) < self.global_mvs,
+            SB32_INTER => self.reference(d.param) && (d.has_resid == 0 || resid(false)),
+            SB32_INTRA => self.intra(d.param, false) && resid(true),
+            _ => false,
+        }
+    }
+
+    fn mb16(&self, d: &GpuMb16Dec) -> bool {
+        let resid = |intra| {
+            self.resid(
+                16,
+                intra,
+                d.tx_y,
+                d.chroma_mode,
+                [d.off_y, d.off_co, d.off_cg],
+            )
+        };
+        match d.kind {
+            MB16_SOLID | MB16_SPLIT8 => true,
+            MB16_SKIP_ZERO | MB16_SKIP_GOLDEN => !self.is_key,
+            MB16_INTER => self.reference(d.param) && (d.has_resid == 0 || resid(false)),
+            MB16_INTRA => self.intra(d.param, false) && resid(true),
+            _ => false,
+        }
+    }
+
+    fn b8(&self, d: &GpuB8Dec, odd: bool, pals: &[GpuPalettePayload]) -> bool {
+        let resid = |intra| {
+            self.resid(
+                8,
+                intra,
+                d.tx_y,
+                d.chroma_mode,
+                [d.off_y[0], d.off_co, d.off_cg],
+            ) && (d.split_4x4 == 0 || d.off_y.iter().all(|&o| self.coeffs(o, 4)))
+        };
+        let inter = d.has_resid == 0 || resid(false);
+        match d.kind {
+            B8_SKIP_ZERO | B8_SKIP_GOLDEN => !self.is_key,
+            B8_INTER => self.reference(d.param) && inter,
+            B8_INTRA => self.intra(d.param, odd) && resid(true),
+            B8_IBC => inter,
+            B8_CACHE => (d.mv_dx as u16 as usize) < self.cache_slots && inter,
+            B8_PALETTE => pals.get(d.off_y[0] as usize).is_some_and(|p| {
+                (2..=8).contains(&p.num_colors)
+                    && u16::from(p.indices.iter().fold(0, |m, &i| m.max(i))) < p.num_colors
+            }),
+            _ => false,
+        }
+    }
+}
+
+/// Emits the rows' tokens. Returns how many blocks the GPU left without a valid decision: their
+/// tokens are missing, so with any the frame can't be sent.
 #[allow(clippy::too_many_arguments)]
 fn emit_sb64_row_range(
     row_start: usize,
@@ -4282,6 +4434,7 @@ fn emit_sb64_row_range(
     bh: usize,
     has_coarse: bool,
     has_globals: bool,
+    limits: DecisionLimits,
     sb32s: &[GpuSb32Dec],
     mb16s: &[GpuMb16Dec],
     b8s: &[GpuB8Dec],
@@ -4292,7 +4445,8 @@ fn emit_sb64_row_range(
     breakdown: &mut FrameModeBreakdown,
     cache_inserts: &mut Vec<(usize, usize)>,
     coarse_keep_bits: &mut [u64],
-) {
+) -> usize {
+    let mut bad = 0usize;
     let mut child_sbs: [usize; 4] = [0; 4];
     let mut mag_scratch = [0u8; 33 * 33];
     for sb64y in row_start..row_end {
@@ -4311,6 +4465,13 @@ fn emit_sb64_row_range(
                     child_sbs[n_child] = sby * sb_cols + sbx;
                     n_child += 1;
                 }
+            }
+
+            let ok = |&&idx: &&usize| limits.sb32(&sb32s[idx]);
+            let good = child_sbs[..n_child].iter().filter(ok).count();
+            if good < n_child {
+                bad += n_child - good;
+                continue;
             }
 
             // Check lossless 64x64 quad collapse!
@@ -4457,6 +4618,10 @@ fn emit_sb64_row_range(
                                     continue;
                                 }
                                 let mb = &mb16s[(by0 / 2) * mb_cols + (bx0 / 2)];
+                                if !limits.mb16(mb) {
+                                    bad += 1;
+                                    continue;
+                                }
                                 match mb.kind {
                                     MB16_SKIP_ZERO => {
                                         em.push(CTX_MB16_MODE, 0);
@@ -4549,6 +4714,10 @@ fn emit_sb64_row_range(
                                                 }
                                                 let b8 = &b8s[by * bw + bx];
                                                 let is_odd = ((bx + by) & 1) == 1;
+                                                if !limits.b8(b8, is_odd, pals) {
+                                                    bad += 1;
+                                                    continue;
+                                                }
                                                 match b8.kind {
                                                     B8_SKIP_ZERO => {
                                                         em.push(CTX_B8_MODE, 0);
@@ -4696,25 +4865,22 @@ fn emit_sb64_row_range(
                                                         breakdown.b8_palette += 1;
                                                         cache_inserts.push((bx * 8, by * 8));
                                                     }
-                                                    other => panic!(
-                                                        "undecided B8 kind {other} at ({bx}, {by})"
-                                                    ),
+                                                    _ => bad += 1,
                                                 }
                                             }
                                         }
                                     }
-                                    other => {
-                                        panic!("undecided MB16 kind {other} at ({bx0}, {by0})")
-                                    }
+                                    _ => bad += 1,
                                 }
                             }
                         }
                     }
-                    other => panic!("undecided SB32 kind {other} at ({sbx}, {sby})"),
+                    _ => bad += 1,
                 }
             }
         }
     }
+    bad
 }
 
 const fn make_diag_scan_arr<const M: usize, const MM: usize>() -> [u8; MM] {
@@ -6216,6 +6382,68 @@ mod tests {
                 f1.as_slice(),
                 "Metal decode of Metal q=1 inter frame must be bit-exact"
             );
+        }
+    }
+
+    /// A frame with a block the GPU left undecided, or holding a decision this frame can't have,
+    /// fails instead of aborting the Host or reaching the Viewer, one thread or many, on both encode
+    /// paths. The key frame after it decodes to the encoder's own picture.
+    #[test]
+    fn a_frame_with_a_bad_decision_fails_and_the_next_key_frame_recovers() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        let stale = |kind: u8, param: u8, off_y: i32| GpuSb32Dec {
+            kind,
+            param,
+            off_y,
+            has_resid: 1,
+            ..Default::default()
+        };
+        // (kind, param, coefficients) and whether a key frame carries it.
+        let faults = [
+            (stale(SB32_UNDECIDED, 0, 0), false),
+            (stale(SB32_GLOBAL_SKIP, 14, 0), false),
+            (stale(SB32_INTER, 15, i32::MAX - 2048), false),
+            (stale(SB32_INTRA, 200, 0), false),
+            (stale(SB32_INTER, 15, 0), true),
+        ];
+        for (w, h) in [(128usize, 96usize), (1280, 768)] {
+            let picture = |k: usize| -> Vec<u8> {
+                (0..w * h)
+                    .flat_map(|i| {
+                        let (x, y) = (i % w, i / w);
+                        [(x * k) as u8, (y * 3 + k) as u8, (x ^ y) as u8, 255]
+                    })
+                    .collect()
+            };
+            let mut enc = MetalEncoderSession::new_sized(EncoderConfig::default(), w, h).unwrap();
+            let mut dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+            let slot = Mutex::new(MetalRansSlot::new());
+            let mut rans = MetalRansBackend::new();
+            for (n, &(fault, on_key)) in faults.iter().enumerate() {
+                for pipelined in [false, true] {
+                    let mut encode = |enc: &mut MetalEncoderSession, k: usize, key: bool| {
+                        let src = picture(k);
+                        if pipelined {
+                            enc.prepare_bgra_strided_into_slot(&src, w * 4, w, h, key, &slot)?;
+                            let mut s = slot.lock().unwrap();
+                            rans.finish_slot(&mut s);
+                            Ok(s.bytes().to_vec())
+                        } else {
+                            enc.encode_bgra_strided_borrow(&src, w * 4, w, h, key)
+                                .map(|(b, _)| b.to_vec())
+                        }
+                    };
+                    for (k, key) in [(1, true), (2, false)] {
+                        let bytes: Result<Vec<u8>, String> = encode(&mut enc, k, key);
+                        assert_eq!(dec.decode_frame(&bytes.unwrap()).unwrap(), enc.recon_ycc());
+                    }
+                    enc.next_stale_decision = Some(fault);
+                    let sent = encode(&mut enc, 3, on_key);
+                    assert!(sent.is_err(), "{w}x{h} fault {n} pipelined {pipelined}");
+                }
+            }
         }
     }
 
