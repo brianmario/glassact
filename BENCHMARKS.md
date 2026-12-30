@@ -531,16 +531,19 @@ Behind a link with a 500 ms buffer; near is 1–3 ms of latency, far 30–40 ms:
   trades quality in motion for speed: 3 of the 7 pauses in `ide` now get exact, and a page of `photos`
   gets a slice before the next replaces it. On `photos` over a near 30 Mbit/s link that is all they buy: the
   last picture isn't exact any sooner.
-- **The higher `photos` run (68.8 MB)** had another program on the GPU: 24 ms a `GSC4` frame against 14, so
-  the region spent a while on HEVC. The other run is +11 %.
+- **The higher `photos` run (68.8 MB)** ran at half speed throughout, 24 ms a `GSC4` frame against 14, so
+  codec by content took the region to HEVC and back. An "off" run did the same (`photos` far 30, the 54.7 MB
+  and 4,624 ms), and exact slices don't count towards that choice. The other run is +11 %.
 - **Holding it back on slow links was rejected.** The early start only when no cap, rate or link estimate
   read under 40 Mbit/s: `photos` near 30 went to 52.8 MB (+21 %), exact at 3,760 ms; `scroll-win` far 30 lost
-  its gain (700 ms) and still cost 16.2 MB; 60 Mbit/s was unchanged. The first pauses come before anything
-  is measured.
+  its gain (700 ms) and still cost 16.2 MB; 60 Mbit/s was unchanged. No limit
+  separates them: near 30 often reads the same 40 Mbit/s as near 60, and the first pauses come before
+  anything is measured.
 - **`GSC4` alone** (no HEVC, three rounds or more, one of them in two sittings): the same on `ide` and
   `scroll-win`; `photos` +11 %; `movie` 1,904 → 1,248–1,728 ms; `maps` 1,808–2,650 → 1,216–1,632. On links,
-  `photos` near 30 +22 %, and far 60 +2–11 % and no sooner. `video` 2,750–3,232 → 1,728–2,032 ms, with bytes
-  too uneven to compare: 80.7–84.2 MB and once 113 off, 88.7–92.2 and twice more (119, 134) on.
+  `photos` near 30 +22 %, and far 60 +2–11 % and no sooner. `video` 2,750–3,232 → 1,728–2,032 ms and
+  80.7–84.2 → 88.7–92.2 MB (+5–14 %), leaving out runs whose motion took more, with as many slices: 113 MB
+  off, 119 and 134 on.
 - **Rejected on the way:** without going back to 700 ms, paging through `photos` threw away a slice a page.
 - Balanced and Prefer Sharpness keep 700 / 120 ms: `ide` and `photos` without `--prefer-smoothness` gave the
   same bytes and times as a build without this change. All runs: 0 undecodable, final canvas byte-identical.
@@ -548,7 +551,7 @@ Behind a link with a 500 ms buffer; near is 1–3 ms of latency, far 30–40 ms:
 
 Reproduce: `replay --trace <t> --mode loop --decoder metal --prefer-smoothness --video gsc4-hybrid-hevc`
 (`--video gsc4` for `GSC4` alone; `--frames 900` for `video`), with `--link-mbit <n> --link-buffer-ms 500
---latency 1-3` or `30-40` for the links.
+--latency 1-3` or `30-40` for the links. "Off" is a build without this change.
 
 ### Prefer Smooth Motion: a shorter `GSC4` queue while behind (2026-12-28)
 
