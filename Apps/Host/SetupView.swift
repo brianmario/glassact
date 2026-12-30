@@ -32,23 +32,7 @@ struct SetupView: View {
             .padding(.bottom, 20)
 
             Card {
-                PermissionRow(symbol: "rectangle.dashed.badge.record", title: HostPermissions.PaneName.screenRecording,
-                              detail: "Lets viewers see this screen. Required.",
-                              state: screenState, action: screenAction)
-                Divider().padding(.leading, 54)
-                PermissionRow(symbol: "hand.point.up.left.fill", title: HostPermissions.PaneName.deviceControl,
-                              detail: "Lets viewers use this Mac’s mouse and keyboard. Required for control.",
-                              state: permissions.accessibility ? .granted("Allowed") : .needed("Allow…"),
-                              action: permissions.requestAccessibility)
-                Divider().padding(.leading, 54)
-                PermissionRow(symbol: "network", title: HostPermissions.PaneName.localNetwork,
-                              detail: "Lets viewers on this network find and reach this Mac. Recommended.",
-                              state: localNetworkState, action: permissions.requestLocalNetwork)
-                if permissions.clipboard != .notGated { // macOS 15.4+ only
-                    Divider().padding(.leading, 54)
-                    PermissionRow(symbol: "doc.on.clipboard", title: HostPermissions.PaneName.clipboard,
-                                  detail: clipboardDetail, state: clipboardState, action: permissions.requestClipboard)
-                }
+                VStack(spacing: 0) { PermissionRows(permissions: permissions, divided: true) }
             }
 
             HStack {
@@ -68,11 +52,50 @@ struct SetupView: View {
         .padding(.bottom, 20)
         .frame(width: 540)
         .fixedSize(horizontal: false, vertical: true)
-        .animation(.smooth(duration: 0.25), value: permissions.screenRecording)
-        .animation(.smooth(duration: 0.25), value: permissions.accessibility)
-        .animation(.smooth(duration: 0.25), value: permissions.localNetwork)
-        .animation(.smooth(duration: 0.25), value: permissions.clipboard)
-        .animation(.smooth(duration: 0.25), value: permissions.captureNeedsRelaunch)
+    }
+}
+
+/// The macOS permissions the Host uses, each checking itself off as it's
+/// granted. The setup window shows them on its card, Settings › Permissions
+/// as rows of a form.
+struct PermissionRows: View {
+    let permissions: HostPermissions
+    /// On the setup window's card the rows bring their own padding and dividers.
+    var divided = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            PermissionRow(symbol: "rectangle.dashed.badge.record", title: HostPermissions.PaneName.screenRecording,
+                          detail: "Lets viewers see this screen. Required.",
+                          state: screenState, padded: divided, action: screenAction)
+            divider
+            PermissionRow(symbol: "hand.point.up.left.fill", title: HostPermissions.PaneName.deviceControl,
+                          detail: "Lets viewers use this Mac’s mouse and keyboard. Required for control.",
+                          state: permissions.accessibility ? .granted("Allowed") : .needed("Allow…"),
+                          padded: divided, action: permissions.requestAccessibility)
+            divider
+            PermissionRow(symbol: "network", title: HostPermissions.PaneName.localNetwork,
+                          detail: "Lets viewers on this network find and reach this Mac. Recommended.",
+                          state: localNetworkState, padded: divided, action: permissions.requestLocalNetwork)
+            if permissions.clipboard != .notGated { // macOS 15.4+ only
+                divider
+                PermissionRow(symbol: "doc.on.clipboard", title: HostPermissions.PaneName.clipboard,
+                              detail: clipboardDetail, state: clipboardState, padded: divided,
+                              action: permissions.requestClipboard)
+            }
+        }
+        .animation(motion, value: permissions.screenRecording)
+        .animation(motion, value: permissions.accessibility)
+        .animation(motion, value: permissions.localNetwork)
+        .animation(motion, value: permissions.clipboard)
+        .animation(motion, value: permissions.captureNeedsRelaunch)
+    }
+
+    private var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.25) }
+
+    @ViewBuilder private var divider: some View {
+        if divided { Divider().padding(.leading, 54) }
     }
 
     // MARK: - Row states
@@ -133,6 +156,7 @@ private struct PermissionRow: View {
     let title: String
     let detail: String
     let state: State
+    var padded = true
     let action: () -> Void
 
     var body: some View {
@@ -144,20 +168,20 @@ private struct PermissionRow: View {
                 .background(iconTint.gradient, in: RoundedRectangle(cornerRadius: 7))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).fontWeight(.medium)
+                Text(title).fontWeight(padded ? .medium : .regular)
                 Text(detail)
-                    .font(.caption)
+                    .font(padded ? .caption : .callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if case .unavailable = state {
                     Text("This Mac’s administrator doesn’t allow screen recording, so Glass Act Host can’t share it.")
-                        .font(.caption)
+                        .font(padded ? .caption : .callout)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if case .restart = state {
                     Text("Turned it on? macOS applies it the next time Glass Act Host opens.")
-                        .font(.caption)
+                        .font(padded ? .caption : .callout)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -184,8 +208,8 @@ private struct PermissionRow: View {
                     .font(.callout.weight(.medium))
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 11)
+        .padding(.horizontal, padded ? 12 : 0)
+        .padding(.vertical, padded ? 11 : 4)
         .accessibilityElement(children: .combine)
     }
 

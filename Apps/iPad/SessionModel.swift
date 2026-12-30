@@ -1436,7 +1436,7 @@ final class SessionModel {
         let name = sessionName
         endSession()
         notice = .init(kind: .problem, title: "Not accepting new viewers",
-                       text: "On “\(name)”, choose who can connect in Glass Act Host › Options › New Viewers.")
+                       text: "On “\(name)”, choose who can connect under New Viewers in Glass Act Host.")
     }
 
     // MARK: - App lifecycle

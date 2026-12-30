@@ -20,7 +20,7 @@ let recordCommand = Command(
         .string("from-raw", "<file.scapraw>", "don't record: compress a raw capture left behind by a killed run (with --out)"),
     ],
     notes: """
-      Host › Developer › Record Trace from a terminal (BGRA, sRGB, the main display's own pixels): nothing
+      Host › Settings › Developer › Record trace from a terminal (BGRA, sRGB, the main display's own pixels): nothing
       compresses a frame while the screen is recording, so full-screen video keeps its frame rate, and
       this reports the frames it dropped. A 30 s trace takes up to ~106 GB of disk at 60 fps while it's raw (~42 GB at 24).
       Needs Screen Recording for the app this runs in (your terminal).
