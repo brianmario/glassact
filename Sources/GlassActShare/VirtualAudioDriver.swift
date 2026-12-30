@@ -78,7 +78,7 @@ package struct VirtualAudioDriverConfig: Equatable, Sendable {
     }
 }
 
-/// Installation & load status of `GlassActAudio.driver` for the Host menu and surround negotiation.
+/// Installation & load status of `GlassActAudio.driver` for the Host’s settings and surround negotiation.
 public enum VirtualAudioDriverStatus: Equatable, Sendable {
     /// No embedded `GlassActAudio.driver` in this executable (e.g., CLI or test binary).
     case notBundled

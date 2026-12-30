@@ -1796,7 +1796,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         endSession()
         model.notice = .init(kind: .problem,
                              text: "“\(sessionName)” isn’t accepting new viewers. On that Mac, choose who can "
-                                + "connect in Glass Act Host › Options › New Viewers.")
+                                + "connect under New Viewers in Glass Act Host.")
     }
 
     /// Drop the presentation window and everything scoped to it (otherwise
