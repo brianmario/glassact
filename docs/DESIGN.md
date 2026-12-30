@@ -1857,6 +1857,28 @@ clear.
     from 150 ms until it is back to 0). While it keeps up, the third frame
     carries it over bursts (BENCHMARKS "Prefer Smooth Motion: a shorter `GSC4`
     queue while behind").
+- **Codec by content** (Prefer Smooth Motion only, `followContentCodec`,
+  `ContentCodecPolicy`): `GSC4` shows light changes and short bursts sooner,
+  fast HEVC dense motion. A live region moves between them in place (a new
+  VIDEO_START and sync frame, no dissolve).
+  - To HEVC after 0.5 s of motion that costs `GSC4` too much, by the median of
+    its last 32 frames: more than 1.1 s of encoding for the captures of one
+    second (it can't keep up), or more than 26 ms a frame, HEVC's own time at
+    5K, at 20 captures a second or more. The real capture rate matters: photos
+    paged at 20 a second suit `GSC4`, the same cost at 60 doesn't.
+  - Only on a link with room (`LinkRoomPolicy`) whose video rate
+    hasn't backed off from `GSC4`'s 40 Mbit/s ceiling (HEVC's dense 5K60 is
+    about 35) and whose capacity hasn't read below it, and that has carried
+    20 Mbit/s unless its RTT is a LAN's (15 ms).
+  - HEVC keeps `GSC4`'s 40 Mbit/s send ceiling instead of 4:2:0's 20.
+  - HEVC then runs at a looser frame-QP ceiling (42, not 34), set before its
+    first frame: at 34 dense motion took up to twice `GSC4`'s bytes, and at 38
+    it lost frames on 30–60 Mbit/s links.
+  - Back to `GSC4` after 1 s in which no capture changed over 20 % of the
+    region's 64×64s, before a still region would dissolve. The sync frame is
+    then out of the way of motion, and `GSC4` can sharpen the picture.
+  - Returning to HEVC within 5 s of leaving it doubles the shortest stay there,
+    from 1 s up to 8 s.
 - **Prefer smooth motion** (QUALITY preference 2, to a host advertising
   caps bit 3): while the link has no room (`LinkRoomPolicy`, the judgement
   the AV1 choice uses), the frame-QP ceiling loosens from 34 to
