@@ -96,12 +96,28 @@ enum HostSettingsGallery {
                 list.appearance = NSApp.effectiveAppearance
                 guard let rows = list.bitmapImageRepForCachingDisplay(in: list.bounds) else { return }
                 list.cacheDisplay(in: list.bounds, to: rows)
+                if NSApp.effectiveAppearance.name == .darkAqua { lightenText(in: rows) }
                 var frame = list.convert(list.bounds, to: view)
                 if view.isFlipped { frame.origin.y = view.bounds.height - frame.maxY }
                 rows.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
             }
             NSGraphicsContext.restoreGraphicsState()
             save(bitmap, to: url)
+        }
+    }
+
+    /// Sidebar text is black in dark mode too until the window server puts it
+    /// through the material's color filter. This stands in for that filter.
+    private static func lightenText(in rows: NSBitmapImageRep) {
+        for y in 0..<rows.pixelsHigh {
+            for x in 0..<rows.pixelsWide {
+                guard let color = rows.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                      color.alphaComponent > 0, color.brightnessComponent < 0.02,
+                      // setColor ignores a color from any other color space.
+                      let white = NSColor(white: 1, alpha: color.alphaComponent).usingColorSpace(rows.colorSpace)
+                else { continue }
+                rows.setColor(white, atX: x, y: y)
+            }
         }
     }
 

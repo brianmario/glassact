@@ -114,7 +114,10 @@ private struct MiniatureScreen: View {
     let status: HostStatus
     @State private var wallpaper: CGImage?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
+    /// A glow reads much stronger on a dark background.
+    private var glow: Double { colorScheme == .dark ? 0.3 : 0.55 }
     private var tint: Color { Color(nsColor: status.tint) }
     private var isWatched: Bool { status.activity == .sharing || status.activity == .agent }
 
@@ -122,7 +125,7 @@ private struct MiniatureScreen: View {
         screen
             .frame(width: 168, height: 105)
             .saturation(status.activity == .idle ? 0 : 1)
-            .shadow(color: isWatched ? tint.opacity(0.55) : .black.opacity(0.22), radius: isWatched ? 14 : 6, y: 3)
+            .shadow(color: isWatched ? tint.opacity(glow) : .black.opacity(0.22), radius: isWatched ? 14 : 6, y: 3)
             .overlay(alignment: .bottomTrailing) {
                 SettingsIcon(symbol: status.symbol, tint: tint, size: 36)
                     .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))

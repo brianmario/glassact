@@ -151,7 +151,11 @@ struct SettingsIcon: View {
             .foregroundStyle(.white)
             .frame(width: size * 0.66, height: size * 0.57)
             .frame(width: size, height: size)
-            .background(tint.gradient, in: tile)
+            .background {
+                // The light palette in dark mode too, as in System Settings:
+                // the dark one is brighter, and white symbols wash out on it.
+                tile.fill(tint.gradient).environment(\.colorScheme, .light)
+            }
             .overlay {
                 tile.strokeBorder(LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.05)],
                                                  startPoint: .top, endPoint: .bottom), lineWidth: 0.5)
