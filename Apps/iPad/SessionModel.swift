@@ -203,6 +203,8 @@ final class SessionModel {
     private var preflightInProgress = false
     private var cancelPreflight: (@Sendable () -> Void)?
     private var currentReconnectAttempt = 1
+    /// The address that carried this session, for the redials after it is lost.
+    private var lastWorkingEndpoint: HostEndpoint?
     private var pendingAdvertisedEndpoints: [WireHostEndpoint] = []
     private var sessionPathMonitor: SessionPathMonitor?
     private var trustingOnFirstUse = false
@@ -511,6 +513,7 @@ final class SessionModel {
                 candidates: candidates,
                 pinnedFingerprint: fingerprint,
                 fallbackAttempt: currentReconnectAttempt,
+                lastWorking: lastWorkingEndpoint,
                 cancellableProbe: EndpointProber.liveCancellable(identity: identity)
             ) { [weak self] outcome in
                 guard let self, self.dialTicket == ticket else { return }
@@ -527,7 +530,8 @@ final class SessionModel {
                 }
             }
         } else {
-            let candidate = HostDialPlan.candidate(forAttempt: currentReconnectAttempt, in: candidates)
+            let candidate = HostDialPlan.candidate(forAttempt: currentReconnectAttempt, in: candidates,
+                                                   lastWorking: lastWorkingEndpoint)
                 ?? HostDialPlan.Candidate(endpoint: HostEndpoint(host: host, port: port))
             beginSessionDial(candidate: candidate, fingerprint: fingerprint, sessionSettings: sessionSettings)
         }
@@ -713,6 +717,7 @@ final class SessionModel {
             self.phase = .inSession
             self.stopTailnetPresence()
             self.currentReconnectAttempt = 1
+            self.lastWorkingEndpoint = HostEndpoint(host: self.dialHost, port: self.dialPort)
             self.connectHint = nil
             self.holdsAwake = true
             self.isConnectedViaTailscale = HostEndpoint(host: self.dialHost, port: self.dialPort).isTailscale
@@ -1088,6 +1093,7 @@ final class SessionModel {
         cancelPreflight = nil
         preflightInProgress = false
         currentReconnectAttempt = 1
+        lastWorkingEndpoint = nil
         pendingAdvertisedEndpoints.removeAll()
         sessionPathMonitor?.stop()
         sessionPathMonitor = nil
@@ -1162,6 +1168,7 @@ final class SessionModel {
                 guard let self, let controller, self.controller === controller else { return }
                 self.dialHost = newEndpoint.host
                 self.dialPort = newEndpoint.port
+                self.lastWorkingEndpoint = newEndpoint
                 self.host = newEndpoint.host
                 self.port = String(newEndpoint.port)
                 self.isConnectedViaTailscale = false
@@ -1436,7 +1443,7 @@ final class SessionModel {
         let name = sessionName
         endSession()
         notice = .init(kind: .problem, title: "Not accepting new viewers",
-                       text: "On “\(name)”, choose who can connect in Glass Act Host › Options › New Viewers.")
+                       text: "On “\(name)”, choose who can connect under New Viewers in Glass Act Host.")
     }
 
     // MARK: - App lifecycle

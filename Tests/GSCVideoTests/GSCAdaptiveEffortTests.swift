@@ -1463,6 +1463,21 @@ struct GSCAdaptiveEffortMetalTests {
         #expect(!b.isBehind && b.behindMS == 0, "a second's pause is")
     }
 
+    @Test func frameCostIsTheMedianOfTheLastFrames() {
+        var cost = GSCFrameCost(), last: [Int] = [], rng = SystemRandomNumberGenerator()
+        for i in 1...400 {
+            let us = Int.random(in: 0...(i % 90 < 45 ? 9_000 : 60_000), using: &rng)
+            cost.observe(milliseconds: Double(us) / 1000)
+            last = (last + [us]).suffix(GSCFrameCost.window)
+            let want = last.count < GSCFrameCost.window ? 0 : last.sorted()[GSCFrameCost.window / 2]
+            #expect(abs(cost.medianUS - want) <= 1)
+        }
+        cost.reset()
+        #expect(cost.medianUS == 0)
+        for _ in 0..<GSCFrameCost.window { cost.observe(milliseconds: 5) }
+        #expect(cost.medianUS == 5_000, "nothing left from before the reset")
+    }
+
     @Test func overlappedGPUAndRansInterTimingKeepsFastGPUInTierZero444() {
         // Under 2-slot GPU/rANS pipeline overlap, Stage 1 (`prepareSeconds = 24 ms` on `workerQueue`)
         // and Stage 2 (`ransSeconds = 16 ms` on `ransQueue`) overlap to `24 ms/frame` (< 36 ms

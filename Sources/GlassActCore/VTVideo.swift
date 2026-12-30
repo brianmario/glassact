@@ -47,6 +47,9 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     private var latencyPriority = false
     /// What the running session was created with.
     private var sessionLatencyPriority = false
+    /// The frame-QP ceiling the running session encodes under, once its first frame is submitted.
+    private var sessionMaxFrameQP: Int?
+    private var submittedAny = false
     /// Last presentation time handed to VT (µs); PTS must strictly increase.
     private var lastPTSUS: Int64 = -1
     /// Claimed on VT's output thread when the parameter sets are extracted
@@ -68,7 +71,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// trusts the encoder's cap — for a quality edge that is mostly bytes.
     public let lowLatency: Bool
     public private(set) var lowLatencyActive = false
-    /// Applied at `start`: a ceiling on frame QP — a quality floor: the
+    /// Read at a session's first frame: a ceiling on frame QP — a quality floor: the
     /// encoder may not quantize coarser than this. Nil = VT's choice.
     public var maxFrameQP: Int? = VTHEVCRegionEncoder.defaultMaxFrameQP
     /// The floor in the product (`glassact-bench vquality`, BENCHMARKS
@@ -146,6 +149,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         self.width = width
         self.height = height
         self.onFrame = onFrame
+        submittedAny = false
         configClaimed.withLock { $0 = false }
 
         func create(_ spec: CFDictionary?) -> VTCompressionSession? {
@@ -258,12 +262,17 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         applyBitrate()
     }
 
-    /// Runtime change of the frame-QP ceiling (nil: the product default).
-    /// VT applies MaxAllowedFrameQP mid-session; `maxFrameQPAccepted` says
-    /// whether it took.
+    /// The frame-QP ceiling (nil: the product default). VideoToolbox reads it when a session's first
+    /// frame is encoded: set later, it returns success and changes nothing (measured: the same
+    /// output), so a live stream has to restart (`pendingMaxFrameQPChange`).
     public func setMaxFrameQP(_ qp: Int?) {
         requestedMaxFrameQP = qp
         applyMaxFrameQP()
+    }
+
+    public var pendingMaxFrameQPChange: Int {
+        guard session != nil, submittedAny, let running = sessionMaxFrameQP, let wanted = maxFrameQP else { return 0 }
+        return wanted - running
     }
 
     public func setCompactSyncRecovery(_ on: Bool) {
@@ -281,7 +290,7 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
         let ceiling = compactSyncRecovery ? max(base, 42) : base
         guard ceiling != maxFrameQP else { return }
         maxFrameQP = ceiling
-        guard let session else { return }
+        guard let session, !submittedAny else { return }
         nonisolated(unsafe) let s = session
         vtQueue.async {
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: ceiling as CFNumber)
@@ -325,6 +334,10 @@ public final class VTHEVCRegionEncoder: VideoRegionEncoder, @unchecked Sendable 
     /// get a sixth of the bits the link could carry — soft beyond reading.
     public func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
         guard let session, let pool else { return }
+        if !submittedAny {
+            submittedAny = true
+            sessionMaxFrameQP = maxFrameQP
+        }
         var pb: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb) == noErr, let pixelBuffer = pb else {
             deliverNothing()

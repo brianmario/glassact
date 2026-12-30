@@ -43,8 +43,13 @@ public protocol VideoRegionEncoder: AnyObject {
     func setBitrateCap(_ bitsPerSecond: Int?)
     /// Ceiling on frame QP: the encoder may not quantize coarser than this
     /// (a quality floor that overrides the bitrate target); nil = the
-    /// encoder's own default. Runtime. Default no-op (the mock rig ignores it).
+    /// encoder's own default. Runtime, but see `pendingMaxFrameQPChange`.
+    /// Default no-op (the mock rig ignores it).
     func setMaxFrameQP(_ qp: Int?)
+    /// How far the last ceiling set is above the one the running stream encodes under, when only a new
+    /// encoder can follow it: positive is looser, negative sharper, 0 nothing to follow. Default 0:
+    /// only VideoToolbox's HEVC needs a new encoder.
+    var pendingMaxFrameQPChange: Int { get }
     /// Prefer smooth motion on a thin link (§4.6): the encoder's own trade
     /// of quality for frames, on top of the frame-QP ceiling the engine
     /// already set. Runtime. Default no-op: HEVC's trade is that ceiling
@@ -95,6 +100,9 @@ public protocol VideoRegionEncoder: AnyObject {
     /// (`GSCRegionEncoder`, §4.6), signaling `HostEngine` to step the live region down
     /// hitlessly to the next negotiated codec (`AV1` or hardware `HEVC`). Default false.
     var isComputeOverloaded: Bool { get }
+    /// The median encode of the last inter frames, microseconds (`ContentCodecPolicy`, §4.6).
+    /// Default 0, not known: only `GSC4` reports it.
+    var recentFrameUS: Int { get }
     /// True when the encoder holds unrefined high-quantizer motion distortion in its reference
     /// DPB and wants one low-`Q` inter settle frame once motion pauses (`GSCRegionEncoder`, §4.6).
     /// Default false.
@@ -137,6 +145,7 @@ public extension VideoRegionEncoder {
     func setQualityLevel(_ level: Int) {}
     func setBitrateCap(_ bitsPerSecond: Int?) {}
     func setMaxFrameQP(_ qp: Int?) {}
+    var pendingMaxFrameQPChange: Int { 0 }
     func setSmoothMotion(_ on: Bool) {}
     func setPreferSharpness(_ on: Bool) {}
     @discardableResult
@@ -149,6 +158,7 @@ public extension VideoRegionEncoder {
     var maxPendingFrames: Int { HostEngine.videoMaxPendingFrames }
     var adaptiveEffortTier: Int { 0 }
     var isComputeOverloaded: Bool { false }
+    var recentFrameUS: Int { 0 }
     var needsPostMotionRefine: Bool { false }
     var supportsInStreamLosslessSettle: Bool { false }
     var needsLosslessSettle: Bool { false }

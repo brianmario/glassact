@@ -948,6 +948,51 @@ struct GSCMetalEncoderAndLoopTests {
         }
     }
 
+    /// A frame whose rANS stage fails is already in the encoder's reference, but the Viewer never gets
+    /// it. Nothing predicted from it may go out, and the stream resumes on a key frame.
+    @Test(arguments: [[3], [1], [2, 4]] as [[UInt64]])
+    func aFailedRansStageResumesOnAKeyFrame(failing: [UInt64]) throws {
+        let width = 256, height = 192, frameCount = 9
+        let box = EngineCallbackBox()
+        let enc = GSCRegionEncoder(callbackQueue: box.queue)
+        enc.fixedQ = 20
+        enc.failsRansForTesting = { failing.contains($0) }
+        try #require(box.queue.sync {
+            enc.start(width: width, height: height) { data, sync, config in
+                box.frames.append((data, sync, config))
+                box.delivered.signal()
+            }
+        })
+        // Three at a time, as the engine keeps them, so frames are prepared behind the failing one.
+        for i in 0..<frameCount {
+            let pic = Self.syntheticFrame(i, width: width, height: height)
+            box.queue.sync {
+                pic.withUnsafeBytes { enc.encode(bgra: $0, forceSync: false, timeUS: UInt64(i) * 16_667) }
+            }
+            if i % 3 == 2 {
+                for _ in 0..<3 { #expect(box.delivered.wait(timeout: .now() + 15) == .success) }
+            }
+        }
+        box.queue.sync { enc.stop() }
+
+        let frames = box.queue.sync { box.frames }
+        try #require(frames.count == frameCount, "one delivery a submit, failed or not")
+        for id in failing { #expect(frames[Int(id) - 1].data.isEmpty) }
+        #expect(!frames[frameCount - 1].data.isEmpty, "the stream resumed")
+        let dec = GSCRegionDecoder(backend: .cpu)
+        let config = try #require(frames.first { !$0.data.isEmpty }?.config, "the first frame sent carries it")
+        try #require(dec.start(codec: VideoCodec.gsc4, config: config, width: width, height: height))
+        defer { dec.stop() }
+        var broken = true
+        for (i, frame) in frames.enumerated() {
+            guard !frame.data.isEmpty else { broken = true; continue }
+            if broken { #expect(frame.sync, "frame \(i) follows a lost one without being a key frame") }
+            broken = false
+            #expect(dec.decode(frame.data, sync: frame.sync) { _, _ in }, "frame \(i) didn't decode")
+        }
+        #expect(frames.count(where: \.sync) <= failing.count + 1, "a key frame a failure, no more")
+    }
+
     @Test func incrementalChangedRingMatchesFullCopyAndMetalMatchesCPUBitExact() throws {
         let width = 256, height = 192 // 4×3 = 12 64×64 superblocks
         let sbCols = 4, sbCount = 12

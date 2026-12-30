@@ -14,9 +14,9 @@ import os
 /// Picker) is the manual override for choosing a non-main display; there is
 /// no multi-monitor selection yet.
 ///
-/// The menu is the whole UI, so it leads with what a person needs: is this
-/// Mac shareable right now, how a viewer finds it, and anything blocking it
-/// (missing permissions) — with the log-level detail one submenu down.
+/// The menu is for a glance: is this Mac shareable right now, anything
+/// blocking it, how a viewer finds it, and stopping whoever is connected.
+/// Everything else is in the settings window (`HostSettingsView`).
 @main
 @MainActor
 final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
@@ -35,6 +35,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     nonisolated static func stamp() -> String { wallFormatter.string(from: Date()) }
 
     static func main() {
+        if HostSettingsGallery.runIfAsked() { return }
         setvbuf(stdout, nil, _IOLBF, 0) // stream prints when stdout is a pipe
         print("\(stamp()) glassact-host: build \(BuildInfo.stamp)")
         log.notice("build \(BuildInfo.stamp, privacy: .public)")
@@ -49,18 +50,14 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     private let controller = HostController()
     private let advertiser = NearbyAdvertiser()
     private let header = StatusHeaderView()
-    private weak var chooseDisplayItem: NSMenuItem?
     private let permissions = HostPermissions()
     private var setupWindow: NSWindow?
-    private var approvalsWindow: NSWindow?
-    private var approvalsModel: ApprovedViewersModel?
-    private var approvalsTimer: Timer?
+    private lazy var settings = HostSettingsWindow(
+        model: HostSettingsModel(controller: controller, permissions: permissions))
     /// Last check's answer — a true → false edge means something got
     /// turned off while running, which reopens setup.
     private var requiredWereGranted = false
     private static let setupDoneKey = "glassact.host.setupDone"
-    /// The latest raw status line (Developer submenu; the log has them all).
-    private var statusLine = "starting"
     private var identityError: String?
     /// MetricKit crash and hang reports, and the notice after one (§13).
     private var crashReporter: CrashReporter!
@@ -72,7 +69,6 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     private var uninstallHosting: NSHostingController<UninstallView>?
     private var uninstallRefitPending = false
     private var isUninstalling = false
-    private var isUpdatingAudioDriver = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -83,7 +79,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         controller.onStatus = { [weak self] text in
             print("\(Self.stamp()) glassact-host: \(text)") // paper trail in the Xcode console
             Self.log.notice("\(text, privacy: .public)")
-            DispatchQueue.main.async { self?.statusLine = text }
+            DispatchQueue.main.async { self?.settings.model.latestEvent = text }
         }
         controller.recoverInterruptedTraces()
         controller.recoverInterruptedAudioOutput()
@@ -108,6 +104,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         crashReporter.start()
         updater = AppUpdater { [weak self] text in self?.controller.onStatus(text) }
         updater.start()
+        connectSettings()
         permissions.startLocalNetworkCheck()
         requiredWereGranted = permissions.requiredGranted
         // Cheap no-prompt checks; catches a permission switched off in
@@ -125,10 +122,33 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             controller.startListening()
         } catch {
             identityError = error.localizedDescription
-            statusLine = "identity error: \(error)"
+            settings.model.identityError = identityError
+            settings.model.latestEvent = "identity error: \(error)"
         }
         phaseChanged()
     }
+
+    private func connectSettings() {
+        let model = settings.model
+        model.updater = updater
+        model.onVisibleNearbyChanged = { [weak self] in self?.phaseChanged() }
+        model.onShowCrashNotice = { [weak self] in self?.showCrashNotice() }
+        model.onShowCrashReports = { [weak self] in self?.crashReporter.revealReports() }
+        model.onUninstall = { [weak self] in self?.showUninstall() }
+        controller.onApprovalsChanged = { [weak self] in
+            MainActor.assumeIsolated { self?.settings.refresh() }
+        }
+        NSApp.mainMenu = HostSettingsWindow.mainMenu(target: self, settings: #selector(showSettings))
+    }
+
+    /// Opening the app again while it runs: there's no Dock icon and the menu
+    /// bar may have no room for ours, so this has to lead somewhere.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if setupWindow == nil { settings.show() } else { showSetup(recheck: false) }
+        return false
+    }
+
+    @objc private func showSettings() { settings.show() }
 
     func applicationWillTerminate(_ notification: Notification) {
         if isUninstalling { return }
@@ -152,6 +172,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         if requiredWereGranted && !granted { showSetup(recheck: true) }
         requiredWereGranted = granted
         refitHandSizedWindows()
+        settings.refresh()
     }
 
     /// Below macOS 27, from the one-second check: the setup and crash-notice
@@ -206,14 +227,6 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             crashNoticeWindow = nil // closed unanswered: the menu keeps it, and so does the next launch
             return
         }
-        if let window = notification.object as? NSWindow, window === approvalsWindow {
-            approvalsTimer?.invalidate()
-            approvalsTimer = nil
-            controller.onApprovalsChanged = nil
-            approvalsWindow = nil
-            approvalsModel = nil
-            return
-        }
         guard let window = notification.object as? NSWindow, window === setupWindow else { return }
         if !isUninstalling && permissions.requiredGranted { UserDefaults.standard.set(true, forKey: Self.setupDoneKey) }
         setupWindow = nil
@@ -225,6 +238,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     /// whatever the person is doing; closing it leaves the report waiting
     /// (the menu's first rows offer it until it's answered).
     private func crashNoticeChanged(_ notice: CrashNotice?) {
+        settings.model.crashNoticeTitle = notice?.title
         guard let notice else {
             crashNoticeWindow?.close()
             return
@@ -264,23 +278,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         NSApp.activate()
     }
 
-    @objc private func showCrashReports() {
-        crashReporter.revealReports()
-    }
-
     @objc private func showSetupFromMenu() {
         showSetup(recheck: false)
-    }
-
-    /// "Screen recording is off" for the menu row that leads to setup.
-    private var missingSummary: String {
-        if !permissions.screenRecordingAvailable { return "Screen recording isn’t allowed on this Mac" }
-        return switch (permissions.screenRecording || permissions.captureNeedsRelaunch, permissions.accessibility) {
-        case (false, false): "Screen recording and device control are off"
-        case (false, true): "Screen recording is off — viewers can’t see this screen"
-        case (true, false): "Device control is off — viewers can watch but not control"
-        case (true, true): "Restart Glass Act Host to start recording"
-        }
     }
 
     // MARK: - State → icon, header, Bonjour
@@ -289,6 +288,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         updateStatusIcon()
         updateAdvertising()
         refreshHeader() // live, if the menu is open
+        settings.refresh()
     }
 
     private func updateStatusIcon() {
@@ -326,55 +326,9 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     }
 
     private func refreshHeader() {
-        let tint: NSColor, symbol: String, title: String, subtitle: String
-        if let identityError {
-            (tint, symbol, title, subtitle) = (.systemRed, "exclamationmark", "Can’t Start", identityError)
-        } else {
-            switch controller.phase {
-            case .starting:
-                (tint, symbol, title, subtitle) = (.systemGray, "ellipsis", "Starting…",
-                                                   "Getting ready for viewers")
-            case .needsScreenRecording:
-                (tint, symbol, title, subtitle) = (.systemOrange, "exclamationmark", "Screen Recording Is Off",
-                                                   "Allow Glass Act Host in Privacy & Security")
-            case .listening:
-                let reach = HostPresence.visibleNearby ? "Viewers nearby can connect to “\(HostPresence.computerName)”"
-                                                       : "Viewers can connect to \(HostPresence.localAddress)"
-                (tint, symbol, title, subtitle) = (.controlAccentColor, "rectangle.on.rectangle", "Ready to Share",
-                                                   reach + " · nothing is recorded until one does")
-            case .viewerConnected where controller.agentAccess.snapshot.agentActive:
-                let agent = controller.agentAccess.snapshot
-                let name = agent.label.isEmpty || agent.label == "agent" ? "An agent" : "“\(agent.label)”"
-                if agent.viewOnly {
-                    (tint, symbol, title, subtitle) = (.systemPurple, "eye", "An Agent Is Watching",
-                                                       "\(name) can see this screen but not control it")
-                } else if agent.paused {
-                    (tint, symbol, title, subtitle) = (.systemOrange, "pause.fill", "Agent Paused", agent.pauseReason)
-                } else {
-                    let since = agent.since.map { Self.relative.localizedString(for: $0, relativeTo: Date()) } ?? "just now"
-                    (tint, symbol, title, subtitle) = (.systemPurple, "cursorarrow.rays", "An Agent Is Using This Mac",
-                                                       "\(name) started \(since) · your mouse and keyboard always win")
-                }
-            case .viewerConnected:
-                let since = controller.viewerConnectedAt.map {
-                    Self.relative.localizedString(for: $0, relativeTo: Date())
-                } ?? "just now"
-                (tint, symbol, title, subtitle) = (.systemGreen, "rectangle.fill.on.rectangle.fill",
-                                                   "Sharing This Screen", "A viewer connected \(since)")
-            case .stopped:
-                (tint, symbol, title, subtitle) = (.systemGray, "pause.fill", "Not Listening",
-                                                   "Quit and reopen Glass Act Host to let viewers connect")
-            }
-        }
-        header.update(symbol: symbol, tint: tint, title: title, subtitle: subtitle)
-        chooseDisplayItem?.isHidden = controller.isRunning
+        let status = HostStatus.current(controller, identityError: identityError)
+        header.update(symbol: status.symbol, tint: status.tint, title: status.title, subtitle: status.subtitle)
     }
-
-    private static let relative: RelativeDateTimeFormatter = {
-        let f = RelativeDateTimeFormatter()
-        f.unitsStyle = .full
-        return f
-    }()
 
     // MARK: - Menu
 
@@ -398,7 +352,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         if !permissions.requiredGranted || controller.phase == .needsScreenRecording {
             menu.addItem(item("Finish Setting Up…", symbol: "exclamationmark.triangle.fill",
                               tint: .systemOrange, action: #selector(showSetupFromMenu),
-                              subtitle: missingSummary))
+                              subtitle: permissions.missingSummary ?? "Restart Glass Act Host to start recording"))
             menu.addItem(.separator())
         }
 
@@ -414,66 +368,23 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             menu.addItem(.separator())
         }
 
+        if controller.hasViewer {
+            menu.addItem(item("Disconnect Viewer", symbol: "xmark.circle", action: #selector(disconnectViewer),
+                              subtitle: "Ends the session; the viewer can connect again"))
+        }
+        // A trace keeps capture running on its own, so it can always be stopped from here.
+        if controller.isRecording {
+            menu.addItem(item("Stop Recording Trace", symbol: "stop.circle.fill", tint: .systemRed,
+                              action: #selector(stopRecording)))
+        }
         if identityError == nil {
             menu.addItem(item("Copy Address", symbol: "doc.on.doc", action: #selector(copyAddress),
                               subtitle: HostPresence.localAddress))
-            if !controller.fingerprint.isEmpty {
-                menu.addItem(item("Copy Host Key", symbol: "key", action: #selector(copyFingerprint),
-                                  subtitle: Self.abbreviated(controller.fingerprint)))
-            }
-            menu.addItem(.separator())
-            // No on/off switch: the Host listens while it runs (quitting it stops sharing),
-            // and captures only while a viewer is connected.
-            if controller.hasViewer {
-                menu.addItem(item("Disconnect Viewer", symbol: "xmark.circle", action: #selector(disconnectViewer),
-                                  subtitle: "Ends the session; the viewer can connect again"))
-            }
-            // What the next session shares (not while capture runs).
-            let choose = item("Choose Display…", symbol: "display", action: #selector(chooseDisplay),
-                              subtitle: "The display a viewer sees when it connects")
-            choose.isHidden = controller.isRunning
-            chooseDisplayItem = choose
-            menu.addItem(choose)
-            menu.addItem(.separator())
-        }
-
-        menu.addItem(.sectionHeader(title: "Options"))
-        menu.addItem(bandwidthItem())
-        menu.addItem(systemAudioItem())
-        let lock = item("Lock Screen When Viewer Leaves", symbol: "lock",
-                        action: #selector(toggleLockOnDisconnect))
-        lock.state = controller.lockOnDisconnect ? .on : .off
-        lock.toolTip = "Locks this Mac \(HostController.lockGraceSeconds) seconds after a viewer drops, "
-            + "unless it reconnects"
-        menu.addItem(lock)
-        let visible = item("Visible to Nearby Viewers", symbol: "dot.radiowaves.left.and.right",
-                           action: #selector(toggleVisibleNearby))
-        visible.state = HostPresence.visibleNearby ? .on : .off
-        visible.toolTip = "Viewers on this network list this Mac by name. "
-            + "They still need this Mac’s password or your approval to connect."
-        menu.addItem(visible)
-        menu.addItem(newViewersItem())
-        let login = item("Open at Login", symbol: "power", action: #selector(toggleOpenAtLogin),
-                         subtitle: OpenAtLogin.needsApproval ? "Switched off in Login Items" : nil)
-        login.state = OpenAtLogin.isEnabled ? .on : .off
-        login.toolTip = "Starts Glass Act Host when you log in, so viewers can reach this Mac after a restart"
-        menu.addItem(login)
-        menu.addItem(agentsItem())
-        menu.addItem(item("Permissions…", symbol: "lock.shield", action: #selector(showSetupFromMenu)))
-        if controller.authorizedViewers.count > 0 {
-            menu.addItem(approvedViewersItem())
         }
         menu.addItem(.separator())
-
-        menu.addItem(developerItem())
-        menu.addItem(.separator())
-        menu.addItem(item("About Glass Act Host", symbol: nil, action: #selector(showAbout)))
-        if updater?.isEnabled == true {
-            menu.addItem(updater.menuItem())
-            menu.addItem(updater.prereleaseMenuItem())
-        }
-        menu.addItem(item("Uninstall Glass Act…", symbol: nil, action: #selector(showUninstall)))
-        menu.addItem(.separator())
+        let settingsItem = item("Settings…", symbol: "gearshape", action: #selector(showSettings))
+        settingsItem.keyEquivalent = ","
+        menu.addItem(settingsItem)
         let quit = NSMenuItem(title: "Quit Glass Act Host", action: #selector(NSApplication.terminate(_:)),
                               keyEquivalent: "q")
         menu.addItem(quit)
@@ -494,335 +405,15 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         return item
     }
 
-    private func systemAudioItem() -> NSMenuItem {
-        let sharing = controller.sharesSystemAudio
-        let driverStatus = controller.virtualAudioDriverStatus()
-        let summary: String = switch (sharing, driverStatus) {
-        case (false, _): "Off"
-        case (true, .ready): "On · Stereo & 5.1 / 7.1 Surround"
-        case (true, .updateAvailable): "On · Driver Update Available"
-        case (true, _): "On · Stereo"
-        }
-        let holder = item("System Audio", symbol: "speaker.wave.2", action: nil, subtitle: summary)
-        let sub = NSMenu()
-        sub.autoenablesItems = false
-
-        let share = item("Share System Audio", symbol: nil, action: #selector(toggleSystemAudio),
-                         subtitle: "Share sound from apps on this Mac while sharing a full display. The microphone stays off.")
-        share.state = sharing ? .on : .off
-        sub.addItem(share)
-
-        sub.addItem(.separator())
-        sub.addItem(.sectionHeader(title: "Surround Sound (5.1 / 7.1)"))
-
-        let busyOrConnected = isUpdatingAudioDriver || controller.hasViewer
-        let disabledReason: String? = isUpdatingAudioDriver
-            ? "Updating audio driver…"
-            : (controller.hasViewer ? "Disconnect the viewer before changing the audio driver" : nil)
-
-        switch driverStatus {
-        case .notBundled:
-            let note = NSMenuItem(title: "Surround Audio Driver Unavailable", action: nil, keyEquivalent: "")
-            note.subtitle = "Not embedded in this build"
-            note.isEnabled = false
-            sub.addItem(note)
-
-        case .notInstalled:
-            let install = item(
-                "Install Surround Audio Driver…",
-                symbol: "arrow.down.circle",
-                action: #selector(installSurroundAudioDriver),
-                subtitle: disabledReason ?? "Output-only virtual speaker for discrete 5.1 and 7.1 sound (no microphone)"
-            )
-            install.isEnabled = !busyOrConnected
-            sub.addItem(install)
-
-        case .installedNotLoaded(let version):
-            let reload = item(
-                "Reload Surround Audio Driver…",
-                symbol: "arrow.clockwise.circle",
-                action: #selector(installSurroundAudioDriver),
-                subtitle: disabledReason ?? "Version \(version) is on disk but not loaded by macOS yet"
-            )
-            reload.isEnabled = !busyOrConnected
-            sub.addItem(reload)
-
-            let uninstall = item(
-                "Uninstall Surround Audio Driver…",
-                symbol: "trash",
-                action: #selector(uninstallSurroundAudioDriver),
-                subtitle: disabledReason ?? "Removes /Library/Audio/Plug-Ins/HAL/GlassActAudio.driver"
-            )
-            uninstall.isEnabled = !busyOrConnected
-            sub.addItem(uninstall)
-
-        case .updateAvailable(let installed, let bundled):
-            let update = item(
-                "Update Surround Audio Driver…",
-                symbol: "arrow.triangle.2.circlepath.circle",
-                action: #selector(installSurroundAudioDriver),
-                subtitle: disabledReason ?? "Installed \(installed) → \(bundled)"
-            )
-            update.isEnabled = !busyOrConnected
-            sub.addItem(update)
-
-            let uninstall = item(
-                "Uninstall Surround Audio Driver…",
-                symbol: "trash",
-                action: #selector(uninstallSurroundAudioDriver),
-                subtitle: disabledReason ?? "Removes /Library/Audio/Plug-Ins/HAL/GlassActAudio.driver"
-            )
-            uninstall.isEnabled = !busyOrConnected
-            sub.addItem(uninstall)
-
-        case .ready(let version):
-            let statusRow = item(
-                "Surround Audio Driver Installed",
-                symbol: "checkmark.circle.fill",
-                tint: .systemGreen,
-                action: nil,
-                subtitle: "Version \(version) · Output-only (no microphone)"
-            )
-            statusRow.isEnabled = false
-            sub.addItem(statusRow)
-
-            let uninstall = item(
-                "Uninstall Surround Audio Driver…",
-                symbol: "trash",
-                action: #selector(uninstallSurroundAudioDriver),
-                subtitle: disabledReason ?? "Removes /Library/Audio/Plug-Ins/HAL/GlassActAudio.driver"
-            )
-            uninstall.isEnabled = !busyOrConnected
-            sub.addItem(uninstall)
-        }
-
-        sub.addItem(.separator())
-        let note = NSMenuItem(
-            title: "Stereo needs no driver. Surround activates only when requested and restores your speakers afterward.",
-            action: nil,
-            keyEquivalent: ""
-        )
-        note.isEnabled = false
-        sub.addItem(note)
-
-        holder.submenu = sub
-        return holder
-    }
-
-    private func bandwidthItem() -> NSMenuItem {
-        let current = controller.bandwidthLimitMbit
-        let holder = item("Bandwidth", symbol: "speedometer", action: nil,
-                          subtitle: current == 0 ? "Automatic" : "Up to \(current) Mbit/s")
-        let sub = NSMenu()
-        for mbit in HostController.bandwidthChoicesMbit {
-            let choice = NSMenuItem(title: mbit == 0 ? "Automatic" : "Up to \(mbit) Mbit/s",
-                                    action: #selector(setBandwidth(_:)), keyEquivalent: "")
-            choice.target = self
-            choice.tag = mbit
-            choice.state = current == mbit ? .on : .off
-            if mbit == 0 { choice.subtitle = "Follows what the network can carry" }
-            sub.addItem(choice)
-            if mbit == 0 { sub.addItem(.separator()) }
-        }
-        holder.submenu = sub
-        return holder
-    }
-
-    /// Options › New Viewers: how a viewer this Mac hasn't approved gets in.
-    private func newViewersItem() -> NSMenuItem {
-        let policy = controller.newViewerPolicy
-        let failures = controller.failedSignIns
-        let summary: String = switch policy {
-        case .signIn: failures == 0 ? "Sign in with this Mac’s password"
-            : "\(failures) wrong password\(failures == 1 ? "" : "s") · last from \(controller.lastFailedSignInAddress)"
-        case .ask: "Ask me each time"
-        case .closed: "Not allowed"
-        }
-        let holder = item("New Viewers", symbol: failures > 0 && policy == .signIn ? "person.badge.shield.exclamationmark"
-                                                                                  : "person.badge.plus",
-                          action: nil, subtitle: summary)
-        let sub = NSMenu()
-        let choices: [(NewViewerPolicy, String, String)] = [
-            (.signIn, "Sign In with This Mac’s Password",
-             "A new viewer enters this Mac’s user name and password. Nothing appears here."),
-            (.ask, "Ask Me Each Time", "This Mac shows a dialog with a code to compare."),
-            (.closed, "Don’t Allow", "Only viewers you’ve already approved can connect."),
-        ]
-        for (value, title, explanation) in choices {
-            let choice = NSMenuItem(title: title, action: #selector(setNewViewerPolicy(_:)), keyEquivalent: "")
-            choice.target = self
-            choice.representedObject = value.rawValue
-            choice.state = policy == value ? .on : .off
-            choice.subtitle = explanation
-            sub.addItem(choice)
-        }
-        sub.addItem(.separator())
-        let note = NSMenuItem(title: "Agents always ask, and never get this Mac’s password.", action: nil, keyEquivalent: "")
-        note.isEnabled = false
-        sub.addItem(note)
-        holder.submenu = sub
-        return holder
-    }
-
-    @objc private func setNewViewerPolicy(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let policy = NewViewerPolicy(rawValue: raw) else { return }
-        controller.newViewerPolicy = policy
-    }
-
-    /// Options › Approved Viewers…: opens the window that lists them.
-    private func approvedViewersItem() -> NSMenuItem {
-        let entries = controller.authorizedViewers.all
-        let agents = entries.filter(\.isAgent).count
-        let viewers = entries.count - agents
-        func count(_ n: Int, _ one: String, _ many: String) -> String { n == 1 ? "1 \(one)" : "\(n) \(many)" }
-        let summary = [viewers == 0 ? nil : count(viewers, "viewer", "viewers"),
-                       agents == 0 ? nil : count(agents, "agent", "agents")].compactMap { $0 }
-        return item("Approved Viewers…", symbol: "person.2", action: #selector(showApprovedViewers),
-                    subtitle: summary.joined(separator: " · "))
-    }
-
-    @objc private func showApprovedViewers() {
-        if let approvalsWindow {
-            approvalsModel?.reload()
-            approvalsWindow.makeKeyAndOrderFront(nil)
-            NSApp.activate()
-            return
-        }
-        let model = ApprovedViewersModel(controller: controller)
-        let view = ApprovedViewersView(model: model) { [weak self] in self?.approvalsWindow?.close() }
-        let hosting = NSHostingController(rootView: view)
-        // SwiftUI sizes this one on every macOS: the loop below 27 was seen in
-        // the full-size-content, fixed-size windows, and this list would ask
-        // the hand sizing for all the height it's offered.
-        hosting.sizingOptions = [.preferredContentSize]
-        let window = NSWindow(contentViewController: hosting)
-        window.styleMask = [.titled, .closable, .resizable]
-        window.title = "Approved Viewers"
-        window.isReleasedWhenClosed = false
-        window.delegate = self
-        window.setContentSize(hosting.view.fittingSize)
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
-        approvalsWindow = window
-        approvalsModel = model
-        controller.onApprovalsChanged = { [weak model] in model?.reload() }
-        // "Connected now" and the relative times stay current while it's open.
-        approvalsTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak model] _ in
-            MainActor.assumeIsolated { model?.reload() }
-        }
-    }
-
-    /// Options › Agents: whether agents may take control, for how long, and
-    /// the record of what they did.
-    private func agentsItem() -> NSMenuItem {
-        let access = controller.agentAccess
-        let holder = item("Agents", symbol: "cursorarrow.rays", action: nil,
-                          subtitle: access.allowControl ? nil : "Watch only")
-        let sub = NSMenu()
-        sub.autoenablesItems = false
-        let allow = item("Allow Agents to Control This Mac", symbol: nil, action: #selector(toggleAgentControl))
-        allow.state = access.allowControl ? .on : .off
-        allow.toolTip = "Off: approved agents can still see the screen, but their mouse and keyboard input is ignored"
-        sub.addItem(allow)
-        sub.addItem(.sectionHeader(title: "Time Limit"))
-        for minutes in AgentAccess.timeLimitChoices {
-            let choice = NSMenuItem(title: minutes == 0 ? "No Limit" : minutes < 60 ? "\(minutes) Minutes"
-                                        : minutes == 60 ? "1 Hour" : "\(minutes / 60) Hours",
-                                    action: #selector(setAgentTimeLimit(_:)), keyEquivalent: "")
-            choice.target = self
-            choice.tag = minutes
-            choice.state = access.timeLimitMinutes == minutes ? .on : .off
-            sub.addItem(choice)
-        }
-        sub.addItem(.separator())
-        sub.addItem(item("Show Agent Activity", symbol: "list.bullet.rectangle", action: #selector(showAgentAudit)))
-        holder.submenu = sub
-        return holder
-    }
-
-    /// Traces, recordings and the raw status line: for whoever is tuning
-    /// the codec, out of everyone else's way.
-    private func developerItem() -> NSMenuItem {
-        let holder = item("Developer", symbol: "hammer", action: nil)
-        let sub = NSMenu()
-        sub.autoenablesItems = false
-        let record = item(controller.isRecording ? "Stop Recording Trace" : "Record Trace",
-                          symbol: controller.isRecording ? "stop.circle.fill" : "record.circle",
-                          tint: controller.isRecording ? .systemRed : nil, action: #selector(toggleRecording))
-        sub.addItem(record)
-        sub.addItem(item("Record 30 Seconds", symbol: "timer", action: #selector(timedRecording),
-                         subtitle: "Starts in 5 seconds"))
-        sub.addItem(item("Show Traces in Finder", symbol: "folder", action: #selector(showTraces)))
-        sub.addItem(.separator())
-        sub.addItem(item("Save Diagnostics Bundle", symbol: "shippingbox",
-                         action: #selector(saveDiagnosticsBundle),
-                         subtitle: controller.hasViewer ? "Includes connected Viewer" : "This Mac only"))
-        sub.addItem(item("Show Diagnostics in Finder", symbol: "folder", action: #selector(showDiagnostics)))
-        sub.addItem(item("Show Crash Reports in Finder", symbol: "doc.text.magnifyingglass",
-                         action: #selector(showCrashReports)))
-        sub.addItem(.separator())
-        let latest = NSMenuItem(title: String(statusLine.prefix(64)) + (statusLine.count > 64 ? "…" : ""),
-                                action: nil, keyEquivalent: "")
-        latest.isEnabled = false
-        latest.toolTip = statusLine
-        sub.addItem(.sectionHeader(title: "Latest Event"))
-        sub.addItem(latest)
-        holder.submenu = sub
-        return holder
-    }
-
-    /// "ga1qz8fw3k5… …0d2yhqw4".
-    nonisolated static func abbreviated(_ fp: String) -> String {
-        QUICIdentity.abbreviatedKeyString(fp)
-    }
-
     // MARK: - Actions
-
-    @objc private func chooseDisplay() {
-        controller.presentPicker()
-    }
 
     @objc private func disconnectViewer() {
         controller.disconnectViewer()
         phaseChanged()
     }
 
-    @objc private func toggleRecording() {
-        controller.toggleRecording()
-    }
-
-    @objc private func timedRecording() {
-        controller.timedRecording()
-    }
-
-    @objc private func showTraces() {
-        let dir = HostController.dataDirectory.appendingPathComponent("traces")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(dir)
-    }
-
-    @objc private func saveDiagnosticsBundle() {
-        statusLine = "assembling diagnostics bundle…"
-        controller.saveDiagnosticsBundle { result in
-            if case let .success(saved) = result {
-                NSWorkspace.shared.activateFileViewerSelecting([saved.url])
-            }
-        }
-    }
-
-    @objc private func showDiagnostics() {
-        let dir = controller.diagnosticsDirectory
-        try? FileManager.default.createDirectory(
-            at: dir,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        if let newest = DiagnosticsBundleStore(directory: dir).bundles().first {
-            NSWorkspace.shared.activateFileViewerSelecting([newest])
-        } else {
-            NSWorkspace.shared.open(dir)
-        }
+    @objc private func stopRecording() {
+        if controller.isRecording { controller.toggleRecording() }
     }
 
     @objc private func pauseAgent() {
@@ -833,119 +424,9 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         controller.resumeAgent()
     }
 
-    @objc private func toggleAgentControl() {
-        controller.agentAccess.allowControl.toggle()
-        controller.agentAudit.log("agent control switched \(controller.agentAccess.allowControl ? "on" : "off") at this Mac")
-    }
-
-    @objc private func setAgentTimeLimit(_ sender: NSMenuItem) {
-        controller.agentAccess.timeLimitMinutes = sender.tag
-    }
-
-    @objc private func showAgentAudit() {
-        let url = controller.agentAudit.fileURL
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        }
-        NSWorkspace.shared.open(url)
-    }
-
-    @objc private func toggleSystemAudio() {
-        controller.sharesSystemAudio.toggle()
-    }
-
-    @objc private func installSurroundAudioDriver() {
-        guard !isUpdatingAudioDriver, !controller.hasViewer else { return }
-        isUpdatingAudioDriver = true
-        let delegate = self
-        controller.installSurroundAudioDriver { result in
-            delegate.isUpdatingAudioDriver = false
-            switch result {
-            case .success(.ready), .success(.updateAvailable),
-                 .success(.notInstalled), .success(.notBundled):
-                break
-            case .success(.installedNotLoaded):
-                delegate.showAudioDriverAlert(
-                    title: "Surround Audio Driver Installed",
-                    message: "GlassActAudio.driver was copied into /Library/Audio/Plug-Ins/HAL, "
-                        + "but macOS hasn’t finished loading it yet. Try Reload Surround Audio Driver or restart this Mac."
-                )
-            case .failure(.cancelled):
-                break
-            case .failure(let error):
-                delegate.showAudioDriverAlert(
-                    title: "Couldn’t Install Surround Audio Driver",
-                    message: error.localizedDescription
-                )
-            }
-        }
-    }
-
-    @objc private func uninstallSurroundAudioDriver() {
-        guard !isUpdatingAudioDriver, !controller.hasViewer else { return }
-        isUpdatingAudioDriver = true
-        let delegate = self
-        controller.uninstallSurroundAudioDriver { result in
-            delegate.isUpdatingAudioDriver = false
-            switch result {
-            case .success, .failure(.cancelled):
-                break
-            case .failure(let error):
-                delegate.showAudioDriverAlert(
-                    title: "Couldn’t Uninstall Surround Audio Driver",
-                    message: error.localizedDescription
-                )
-            }
-        }
-    }
-
-    private func showAudioDriverAlert(title: String, message: String) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = title
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        NSApp.activate()
-        alert.runModal()
-    }
-
-    @objc private func toggleLockOnDisconnect() {
-        controller.lockOnDisconnect.toggle()
-    }
-
-    @objc private func toggleVisibleNearby() {
-        HostPresence.visibleNearby.toggle()
-        updateAdvertising()
-    }
-
-    @objc private func toggleOpenAtLogin() {
-        // Switched off in System Settings: only the user can turn it back on there.
-        if OpenAtLogin.needsApproval {
-            OpenAtLogin.openLoginItemsSettings()
-        } else if let error = OpenAtLogin.set(!OpenAtLogin.isEnabled) {
-            controller.onStatus(error)
-        } else if OpenAtLogin.needsApproval {
-            OpenAtLogin.openLoginItemsSettings()
-        }
-    }
-
-    @objc private func setBandwidth(_ sender: NSMenuItem) {
-        controller.bandwidthLimitMbit = sender.tag
-    }
-
     @objc private func copyAddress() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(HostPresence.localAddress, forType: .string)
-    }
-
-    @objc private func copyFingerprint() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(QUICIdentity.keyString(controller.fingerprint), forType: .string)
-    }
-
-    @objc private func showAbout() {
-        NSApp.activate()
-        AboutPanel.show(tagline: "Shares this Mac’s screen with Glass Act Viewer — pixel-exact, over a lossy network.")
     }
 
     @objc private func showUninstall() {
@@ -1046,7 +527,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         controller.stopAndDrainForUninstall()
         crashReporter.stop()
         setupWindow?.close()
-        approvalsWindow?.close()
+        settings.close()
         crashNoticeWindow?.close()
 
         let removeDriver = controller.virtualAudioDriverStatus().isInstalledOnDisk
@@ -1085,9 +566,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     }
 }
 
-/// The menu's first row: what the Host is doing, and the switch that turns
-/// sharing on and off — the way Wi-Fi and Bluetooth put theirs. The menu
-/// stays open while it flips; the row updates in place.
+/// The menu's first row: what the Host is doing. It updates in place while
+/// the menu is open.
 final class StatusHeaderView: NSView {
     private let badge = NSView()
     private let glyph = NSImageView()
