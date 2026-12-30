@@ -11,6 +11,7 @@ import GlassActTestSupport
         let inner: MockVideoEncoder
         let refuses: Bool
         var wanted = false, running: Bool?, stopped = false
+        var ceiling: Int?, runningCeiling: Int?, encoding = false
         init(codecID: UInt8, refuses: Bool = false) {
             inner = MockVideoEncoder(codecID: codecID)
             self.refuses = refuses
@@ -18,11 +19,18 @@ import GlassActTestSupport
         var codecID: UInt8 { inner.codecID }
         func start(width: Int, height: Int, onFrame: @escaping ([UInt8], Bool, [UInt8]?) -> Void) -> Bool {
             guard !refuses, inner.start(width: width, height: height, onFrame: onFrame) else { return false }
-            running = wanted
+            (running, encoding) = (wanted, false)
             return true
         }
         func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+            if !encoding { (encoding, runningCeiling) = (true, ceiling) }
             inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS)
+        }
+        func setMaxFrameQP(_ qp: Int?) { ceiling = qp }
+        var pendingMaxFrameQPChange: Int {
+            guard encoding, !stopped else { return 0 }
+            return (ceiling ?? VTHEVCRegionEncoder.defaultMaxFrameQP)
+                - (runningCeiling ?? VTHEVCRegionEncoder.defaultMaxFrameQP)
         }
         func setLatencyPriority(_ on: Bool) -> Bool {
             wanted = on
@@ -68,6 +76,69 @@ import GlassActTestSupport
         #expect(h.host.stats.videoLatencyRestarts == 2)
         #expect(h.host.stats.videoRegionsFormed == 1 && h.host.stats.videoRegionsDissolved == 0, "in place")
         #expect(h.viewer.stats.videoStarts == 3)
+        #expect(h.viewer.stats.videoDecodeFailures == 0 && h.viewer.stats.videoDropped == 0)
+        #expect(h.settle())
+        #expect(h.canvasMatchesFrame())
+    }
+
+    /// The frame-QP ceiling moves under a live region: it follows in place, once each way, and a
+    /// region that starts under a ceiling already has it.
+    @Test func aLiveRegionFollowsTheFrameQPCeilingInPlace() {
+        let made = Made()
+        var (h, rng) = session(made)
+        prefer(h, sharp: true)
+        h.host.updateSharpCeiling(pressured: false)
+        for _ in 1..<HostEngine.sharpHealthyWindowsMin { h.host.updateSharpCeiling(pressured: false) }
+        #expect(h.host.sharpCeiling, "setup")
+        CodecUpgradeTests.motion(h, frames: 90, &rng)
+        #expect(made.encoders.map(\.runningCeiling) == [nil, HostEngine.sharpMaxFrameQP])
+        prefer(h)
+        CodecUpgradeTests.motion(h, frames: 90, &rng)
+        #expect(made.encoders.map(\.runningCeiling) == [nil, HostEngine.sharpMaxFrameQP, nil])
+        #expect(h.host.stats.videoCeilingRestarts == 2, "once each, not every second")
+        #expect(h.host.stats.videoLatencyRestarts == 0)
+        #expect(h.host.stats.videoRegionsFormed == 1 && h.host.stats.videoRegionsDissolved == 0, "in place")
+        #expect(h.viewer.stats.videoDecodeFailures == 0 && h.viewer.stats.videoDropped == 0)
+        #expect(h.settle())
+        #expect(h.canvasMatchesFrame())
+    }
+
+    /// A sharper ceiling spends more bits a frame: a link that has shown itself slow keeps the stream
+    /// it has, and the region's next stream takes the ceiling.
+    @Test func aSharperCeilingWaitsOnASlowLink() {
+        let made = Made()
+        var (h, rng) = session(made)
+        prefer(h, sharp: true)
+        h.host.rateLimit = .capped(bytesPerSecond: HostEngine.tandemMinLinkBytesPerSecond - 1)
+        for _ in 0..<HostEngine.sharpHealthyWindowsMin { h.host.updateSharpCeiling(pressured: false) }
+        CodecUpgradeTests.motion(h, frames: 90, &rng)
+        #expect(h.host.sharpCeiling && made.encoders.map(\.runningCeiling) == [nil])
+        #expect(h.host.stats.videoCeilingRestarts == 0)
+    }
+
+    /// Prefer Smooth Motion: a link that slows down loosens the live stream; once it has room again
+    /// the stream goes on as it is, because sharper frames would cost it frames.
+    @Test func smoothMotionOnlyLoosensALiveRegion() {
+        let made = Made()
+        var (h, rng) = session(made)
+        CodecUpgradeTests.roomy(h)
+        prefer(h, smooth: true)
+        CodecUpgradeTests.motion(h, frames: 90, &rng)
+        #expect(made.encoders.last?.runningCeiling == nil && !h.host.smoothFloor, "setup")
+        let restarts = h.host.stats.videoLatencyRestarts
+        func ceiling(_ qp: Int?) {
+            h.host.forEachActiveEncoder { $0.setMaxFrameQP(qp) }
+            h.host.followEncoderSettings(nowUS: h.now)
+        }
+        h.host.smoothFloor = true
+        ceiling(HostEngine.smoothMaxFrameQP)
+        #expect(h.host.stats.videoCeilingRestarts == 1)
+        CodecUpgradeTests.motion(h, frames: 5, &rng)
+        #expect(made.encoders.last?.runningCeiling == HostEngine.smoothMaxFrameQP)
+        h.host.smoothFloor = false
+        ceiling(nil)
+        CodecUpgradeTests.motion(h, frames: 90, &rng)
+        #expect(h.host.stats.videoCeilingRestarts == 1 && h.host.stats.videoLatencyRestarts == restarts)
         #expect(h.viewer.stats.videoDecodeFailures == 0 && h.viewer.stats.videoDropped == 0)
         #expect(h.settle())
         #expect(h.canvasMatchesFrame())

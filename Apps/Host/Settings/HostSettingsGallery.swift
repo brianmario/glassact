@@ -6,8 +6,9 @@ import SwiftUI
 
 /// Debug builds only: `Glass Act Host --settings-gallery <folder>` draws every
 /// settings pane with made-up data in light and dark, saves a picture of each,
-/// and quits. No controller is made, so nothing listens, no permission is asked
-/// for, and this Mac's name, addresses and approved viewers never appear.
+/// checks that clicking each sidebar row shows its pane, and quits. No
+/// controller is made, so nothing listens, no permission is asked for, and
+/// this Mac's name, addresses and approved viewers never appear.
 @MainActor
 enum HostSettingsGallery {
     private(set) static var isRunning = false
@@ -21,6 +22,7 @@ enum HostSettingsGallery {
         NSApplication.shared.setActivationPolicy(.accessory)
         Task { @MainActor in
             await run(into: folder)
+            await clickSidebar()
             exit(0)
         }
         NSApplication.shared.run()
@@ -59,6 +61,34 @@ enum HostSettingsGallery {
                 }
             }
         }
+    }
+
+    /// Clicks every sidebar row in an ordinary window, as a mouse would.
+    private static func clickSidebar() async {
+        NSApp.appearance = nil
+        let navigation = HostSettingsNavigation(pane: .sharing)
+        let settings = HostSettingsWindow(model: sample(.sharing), navigation: navigation)
+        settings.show()
+        try? await Task.sleep(for: .seconds(1))
+        guard let window = settings.window, let root = window.contentView?.superview, let table = firstTable(in: root)
+        else { return print("clicks: no sidebar") }
+        for pane in HostSettingsPane.allCases.reversed() {
+            let rows = (0..<table.numberOfRows).filter { table.rect(ofRow: $0).height > 20 }
+            guard let index = HostSettingsPane.allCases.firstIndex(of: pane), index < rows.count else { continue }
+            let rect = table.rect(ofRow: rows[index])
+            let point = table.convert(NSPoint(x: rect.minX + 60, y: rect.midY), to: nil)
+            let hit = root.hitTest(root.convert(point, from: nil)).map { String(describing: type(of: $0)) } ?? "nothing"
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                  timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                  clickCount: 1, pressure: 1) { NSApp.postEvent(event, atStart: false) }
+            }
+            try? await Task.sleep(for: .milliseconds(400))
+            print("click \(pane): shows \(navigation.pane), row \(rows[index]) of \(table.numberOfRows), hit \(hit)",
+                  navigation.pane == pane ? "ok" : "FAILED")
+        }
+        settings.close()
     }
 
     /// Beyond the full set in `sharing`, only the panes a scene changes.

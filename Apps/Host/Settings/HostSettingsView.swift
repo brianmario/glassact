@@ -76,7 +76,7 @@ struct HostSettingsView: View {
                 ForEach(HostSettingsPane.groups, id: \.self) { group in
                     Section {
                         ForEach(group) { pane in
-                            row(pane).tag(Optional(pane))
+                            row(pane).tag(pane) // an Optional tag never matches: clicks do nothing
                         }
                     }
                 }
