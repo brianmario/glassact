@@ -389,6 +389,8 @@ the numbers and the reasoning.
 | 10-bit AV1 CPU/SIMD speedups (`perf/av1-10bit`, zero wire changes): `motion.rs` `pack8_u16` + ID-keyed `GOLDEN_FRAME` hash cache (`av1enc_motion_set_ids`), range-checked `i16x8` `inv_txfm2d_10` (`W10`), NEON/SSE4.1 `add_residual_sample`, NEON `dequant_i32_bd`, `I420_10Converter` SIMD4/10-band, and `x86_64` SSE4.1 `deblock` + `cdef` (`lf_sse.rs`, `sse.rs`) | kept (`Metal`-fused `RGB10A2 → I420_10 + proxy8` not built: `k_proxy8` is only ~0.3 ms GPU and CPU `I420_10Converter` is `0.637 ms` parallel without a 59 MB copy or GPU queue stall) | bit-identical streams (`srgb` `9c062d68376040f8`, `10bit` `269c6d569bb64ba3`, `hdr` `797219f90f5cd84e`); M4 Pro 5K `video`: `10bit` `av1seq` **47.2 → 51.7 fps** (`deciding them` **10.34 → 6.94 ms**, `OwnAV1` **12.24 → 11.07 ms**), `hdr` **61.6 → 63.8 fps** (`OwnAV1` **9.81 → 8.65 ms**), `srgb` **54.8 → 60.7 fps**; 5K `pace` 60 Hz `10bit` **48.0 → 51.0–53.3 fps** (`ticks late` **26 → 0**, `engine's tick` **8.23 → 5.56–6.12 ms**), `hdr` **43.3 → 55.3 fps** (`ticks late 0`); 5K `movie` 120 Hz `10bit` **52.0 → 60.7 fps** (matches 8-bit `60.7 fps`); 5K `I420_10Converter` fwd **0.755 → 0.637 ms** / inv **0.955 → 0.678 ms**; `x86_64` Rosetta 1080p postfilter `deblock` **4.0×** (`9.01 → 2.23 ms` 8b, `9.32 → 2.34 ms` 10b) and `cdef` **21.3–21.4×** (`117.4–117.9 → 5.50 ms`) | [entry](#10-bit-av1-cpussimd-speedups-motion-hash-cache-16-bit-itx-residual-i420_10-and-x86_64-sse41-postfilters-2026-12-14) |
 | 5K @ 120 Hz 2-region spatial tandem (`feat/5k-120fps-tandem`, `WireCaps.videoMultiRegion = 1 << 26`): top 22 tile rows VT HEVC + bottom 23 tile rows Glass Act Hybrid AV1, `VideoRegionEncoder.setTargetFrameRate` (`ExpectedFrameRate = 120` on VT + `minSuperblocks = 900` on Hybrid at `> 60 Hz`), 2-slot concurrent VT decode + single-pass Metal compositor, LAN-RTT cold-start gate | kept (horizontal 22/23 split; `GLASSACT_NO_TANDEM=1` opt-out; 60 Hz & 2 Mbit/s thin links unchanged) | M4 Pro 5K `pace` @ 120 Hz (idle load 1.7–2.4): `movie` sRGB solo `57.3` HEVC / `60.7` Hybrid → **`112.0` (180 f) / `118.7` fps (540 f, 4.5 s)** (`HEVC 119.1`, `Hybrid 118.7`, p50 `20.9 / 17.6 ms`, `1.42 ms` tick, 0 late); `movie` HDR10 solo `56.7 / 66.0` → **`109.3` (180 f) / `111.6` fps (540 f)** (`43.2 KB/f`); `video` HDR10 solo `54.0 / 54.7` → **`110.0` fps** (`70.8 KB/f`); warm back-to-back matrix (load 3.4–8.9): `movie` sRGB `49.3 / 61.3 → 91.3–98.2 fps`, HDR10 `51.3 / 60.7 → 94.0–98.4 fps`, `video` sRGB `50.7 / 51.3 → 95.3 fps` (−18 % B), `video` HDR10 `52.0 / 54.0 → 97.3 fps`; 5K `replay --capture-hz 120 --present-frames 120`: Host enc p50 **23.5 / 31.9 → 18.5 ms** (sRGB), **33.1 → 20.3 ms** (HDR10), 2-slot `native VT + Metal` **`4.310 ms`** sRGB (**4.05×** vs BGRA IOSurface `17.461 ms`, render `0.904 ms`) / **`4.561 ms`** HDR10 (**3.18×** vs `14.492 ms`), all faulted goldens byte-exact (`PSNR 43.50 dB`, `SSIM 0.9818`), 2 Mbit/s thin-link bit-identical to `--no-tandem` | [entry](#5k--120-hz-spatial-tandem-concurrent-vt-hevc--hybrid-av1-and-2-slot-metal-compositing-2026-12-14) |
 | HEVC `ExpectedFrameRate = 120` + `PrioritizeEncodingSpeedOverQuality` only under Prefer Smooth Motion (`setLatencyPriority`), off otherwise | kept (was: the rate alone for every 120 Hz Viewer) | M4 Pro full 5K 60 Hz p50 38 → 27 ms with both; the rate alone cost `scroll-win` 42.5 → 40.4 dB, `ide` 46.7 → 45.2 dB (+12 % bytes), `typing-cc` 42.9 → 39.8 dB (+35 %); `movie` unchanged | [entry](#hevc-quality-or-latency-the-120-hz-hint-cost-143-db-2026-12-25) |
+| A live HEVC region restarts its encoder for a new frame-QP ceiling: always for a looser one; for a sharper one only where the link hasn't shown under 20 Mbit/s, never under Prefer Smooth Motion | kept (was: the ceiling never reached a running region) | 3 Mbit/s mid-stream, smooth: `movie` 148 → 187 frames, `photos` 134 → 155; 100 Mbit/s, sharp: `photos` 41.25 → 43.66 dB | [entry](#a-live-hevc-region-follows-its-frame-qp-ceiling-2026-12-29) |
+| The same restart in every case | rejected | sharper on a capped link costs frames: smooth 6 Mbit/s `photos` 63 → 39, 25 Mbit/s 221 → 159; sharp 6 Mbit/s `movie` 177 → 158 | [entry](#a-live-hevc-region-follows-its-frame-qp-ceiling-2026-12-29) |
 | `GSC4` with Prefer Smooth Motion: at most 2 frames waiting while the encoder is behind (`GSCBacklog`), 3 otherwise | kept | M4 Pro 5K 60 Hz `video` p50 66 → 40 ms at the same 39 fps; the other five traces unchanged | [entry](#prefer-smooth-motion-a-shorter-gsc4-queue-while-behind-2026-12-28) |
 | The same limit of 2 all the time | rejected | `photos` 53.5–54.0 → 48.3–50.0 fps, `scroll-win` 57.2 → 56.0 | [entry](#prefer-smooth-motion-a-shorter-gsc4-queue-while-behind-2026-12-28) |
 | Sharpening a picture at rest by encoding it again with fast HEVC (three repeats, or a forced key frame) | measured, not kept | `video`: 33.30 → 33.38 dB after three repeats; in a standalone probe on a synthetic picture a key frame lost 1 dB for 1,016 KB | [entry](#prefer-smooth-motion-gsc4-against-fast-hevc-encode-to-drawn-2026-12-26) |
@@ -495,6 +497,51 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### A live HEVC region follows its frame-QP ceiling (2026-12-29)
+
+Apple M4 Pro, macOS 27.3, Release `glassact-bench`, `replay --mode loop --video vt`, 300 frames of 5K unless
+said, 17–18 ms latency, a 250 ms link buffer, load 9–27 (frames, bytes and scores are in virtual time;
+load moves only the encode times, which aren't used here). VideoToolbox reads `MaxAllowedFrameQP` at a
+stream's first frame, so the ceilings Prefer Sharpness (28) and Prefer Smooth Motion (38) move with the link
+never reached a running region. A restart costs one sync frame, 60–880 KB here. First, a
+restart for every change against none; the runs not listed never restarted:
+
+| preference, link | trace | frames sent | glass-to-glass p95 | PSNR | video MB |
+|---|---|---|---|---|---|
+| smooth, 6 Mbit/s | `photos` | 63 → 39 | 587 → 1,291 ms | 35.70 → 36.04 dB | 8.7 → 8.8 |
+| smooth, 25 | `movie` | 300 → 301 | 58 → 57 | 46.04 → 46.13 | 26.0 → 25.9 |
+| smooth, 25 | `photos` | 221 → 159 | 170 → 188 | 36.32 → 37.73 | 24.6 → 25.7 |
+| smooth, 100 | `movie` | 300 → 301 | 27 → 27 | 46.04 → 46.13 | 26.0 → 25.9 |
+| smooth, 100 | `photos` | 282 → 283 | 56 → 62 | 36.80 → 39.03 | 30.9 → 47.1 |
+| sharp, 3 | `movie` | 84 → 70 | 514 → 519 | 44.50 → 44.60 | 4.5 → 4.4 |
+| sharp, 6 | `movie` | 177 → 158 | 427 → 427 | 44.35 → 44.87 | 8.9 → 8.8 |
+| sharp, 25 | `movie` | 300 → 281 | 58 → 322 | 46.30 → 45.99 | 26.6 → 24.2 |
+| sharp, 100 | `movie` | 300 → 301 | 27 → 32 | 46.30 → 46.98 | 26.6 → 34.6 |
+| sharp, 100 | `photos` | 282 → 283 | 68 → 127 | 41.25 → 43.66 | 30.4 → 47.7 |
+
+- **Sharper costs frames wherever the link is the limit.** Prefer Smooth Motion asks for the opposite, so it
+  never restarts for a sharper ceiling: the region goes on as it is, as before. It gives up the 2.2 dB on
+  `photos` at 100 Mbit/s, until the region's next stream.
+- **Prefer Sharpness** restarts for a sharper one only while the link hasn't shown itself under 20 Mbit/s
+  (`linkShown`). With that, 3 and 6 Mbit/s are back to 84 and 177 frames and 100 Mbit/s keeps its gain.
+  25 Mbit/s still pays once: nothing had measured the link before the sharper frames filled it. Each
+  fall-back doubles the wait for the next try (`sharpHealthyNeeded`).
+- **Looser pays for its sync frame.** On that 25 Mbit/s `movie`, not following the ceiling back left 243
+  frames instead of 281. Under Prefer Smooth Motion, a region formed with room and the link then falling
+  from 25 to 3 Mbit/s, without → with the restart: `movie` 148 → 187 frames and `photos` 134 → 155 of 800
+  replayed, `scroll-win` 136 → 137 of 300. On the first two p95 fell (772 → 704, 982 → 944 ms) and p50 rose
+  (112 → 149, 104 → 113 ms); PSNR 44.28 → 43.47 and 38.25 → 38.56 dB. One run each.
+- **What Prefer Sharpness now costs:** on a fast link 30–57 % more video bytes for that sharpness, and on the
+  25 Mbit/s `movie` 19 frames and a p95 of 322 ms for nothing. Balanced only follows a change of preference.
+- A stall's compact stream (`setCompactSyncRecovery`) already starts under its own ceiling: `movie` at 3 Mbit/s
+  with a 2 s stall recovered once under Prefer Smooth Motion and restarted no encoder for the ceiling.
+- Every run ended byte-identical, with nothing undecodable. Not measured: a live session, other Macs, Intel.
+
+Reproduce: `replay --mode loop --video vt --frames 300 --latency 17-18 --link-mbit <n> --link-buffer-ms 250
+--prefer-sharpness` (or `--prefer-smoothness`) `--score-every 10 --golden`; `--no-codec-upgrade` is the side
+without restarts. The falling link was `--fault-dissolve 70 --fault-stall 100,<ms>` with the stalled rate
+changed to 3 Mbit/s in the source, and a temporary switch for the looser restart.
 
 ### Prefer Smooth Motion: a shorter `GSC4` queue while behind (2026-12-28)
 

@@ -1795,7 +1795,13 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
 - Large region frames (`≥ 1 MiB`) copy BGRA into the pooled `CVPixelBuffer` in
   8 parallel bands (`DispatchQueue.concurrentPerform`, single contiguous
   `copyMemory` per band when `dstStride == width * 4`).
-- `MaxAllowedFrameQP = 34` is the quality floor.
+- `MaxAllowedFrameQP = 34` is the quality floor. VideoToolbox reads it at a
+  stream's first frame only: set later, it returns success and changes nothing.
+  When the ceiling moves (below), a live region follows within a second by
+  restarting its encoder in place (`restartsForCeiling`): always for a looser
+  ceiling, and for a sharper one only while the link hasn't shown itself under
+  20 Mbit/s and never under Prefer Smooth Motion. Otherwise the region's next
+  stream takes it.
 - Bitrate is set by `VideoRateController` (§4.9). Quality levels 0–3 step it
   by about 0.66× each.
 
@@ -1852,7 +1858,7 @@ clear.
     scrolls (BENCHMARKS "HEVC: quality or latency").
   - VideoToolbox only reads them at a stream's start. A live region follows a
     changed preference within a second by restarting its encoder in place
-    (`followLatencyPriority`: a new VIDEO_START and sync frame, no dissolve).
+    (`followEncoderSettings`: a new VIDEO_START and sync frame, no dissolve).
   - `GSC4` follows the same call without a restart. With Prefer Smooth Motion at
     most 2 frames wait in its encoder, where Tier 0 allows 3, but only while it
     is behind (`GSCBacklog`: encode time over 16.7 ms a frame, summed; behind

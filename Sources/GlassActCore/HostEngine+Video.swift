@@ -390,6 +390,15 @@ extension HostEngine {
         }
     }
 
+    /// A cap, the video rate or a queued link reads below what two codecs' or HEVC's frames need
+    /// (`tandemMinLinkBytesPerSecond`, 20 Mbit/s). False while nothing has been measured.
+    func linkShown(under minimum: Int) -> Bool {
+        if videoRate.rate > 0 && videoRate.rate < minimum { return true }
+        if case let .capped(bytes) = rateLimit, bytes < minimum { return true }
+        let linkCap = linkCapacityBytesPerSecond
+        return linkCap > 0 && linkCap < minimum
+    }
+
     /// Whether a full-screen region of `(w × h)` spanning tile rows `r0...r1`
     /// should split horizontally into 2 spatial tandem regions:
     /// slot 0 (top half, `floor(rows/2)` rows) on hardware VT HEVC +
@@ -879,17 +888,30 @@ extension HostEngine {
         submitInitialFrames()
     }
 
-    /// Restarts a live region's encoder when it can only follow a changed latency preference from a
-    /// new stream (`setLatencyPriority`). The Viewer's preference arrives after the first region may
-    /// have formed, and full-screen video may never dissolve it.
+    /// Whether a live region restarts its encoder for a frame-QP ceiling `change` looser (positive) or
+    /// sharper (negative). Always for a looser one: the link can't carry the frames there are. A
+    /// sharper one spends more bits a frame, so only where the link hasn't shown itself slow, and never
+    /// under Prefer Smooth Motion, which would pay in frames for it (BENCHMARKS "A live HEVC region
+    /// follows its frame-QP ceiling"). The region's next stream takes the ceiling either way.
+    func restartsForCeiling(_ change: Int) -> Bool {
+        if change >= 0 { return change > 0 }
+        return !policyPreferSmoothness && !linkShown(under: Self.tandemMinLinkBytesPerSecond)
+    }
+
+    /// Restarts a live region's encoder when it can only follow a changed latency preference
+    /// (`setLatencyPriority`) or frame-QP ceiling (`pendingMaxFrameQPChange`) from a new stream. The
+    /// Viewer's preference arrives after the first region may have formed, the ceiling moves with the
+    /// link, and full-screen video may never dissolve it.
     ///
-    /// In place, as `upgradeRegionCodec`; judged once a second, so flipping the setting back and
+    /// In place, as `upgradeRegionCodec`; judged once a second, so flipping a setting back and
     /// forth costs one sync frame a second at most.
-    func followLatencyPriority(nowUS: UInt64) {
+    func followEncoderSettings(nowUS: UInt64) {
         guard regionActive, upgradesLiveRegions, videoRecoveryRung == 0, !regionUpgradeFailed,
               let factory = videoEncoderFactory else { return }
-        for s in 0..<regionActiveCount
-        where regionSlots[s].active && regionSlots[s].encoder?.setLatencyPriority(policyPreferSmoothness) == true {
+        for s in 0..<regionActiveCount {
+            guard regionSlots[s].active, let running = regionSlots[s].encoder else { continue }
+            let forLatency = running.setLatencyPriority(policyPreferSmoothness)
+            guard forLatency || restartsForCeiling(running.pendingMaxFrameQPChange) else { continue }
             let codec = regionSlots[s].codec, r = regionSlots[s].pixelRect
             let generation = regionGeneration &+ 1
             guard let encoder = factory(codec) else { continue }
@@ -907,8 +929,8 @@ extension HostEngine {
             regionGeneration = generation
             regionSlots[s].generation = generation
             beginRegionStream(slotIndex: s, encoder: encoder, codec: codec, nowUS: nowUS)
-            stats.videoLatencyRestarts += 1
-            traceDrag("region latency restart slot=\(s) tick=\(videoTickCounter) low=\(policyPreferSmoothness)")
+            if forLatency { stats.videoLatencyRestarts += 1 } else { stats.videoCeilingRestarts += 1 }
+            traceDrag("region encoder restart slot=\(s) tick=\(videoTickCounter) low=\(policyPreferSmoothness) maxQP=\(regionMaxFrameQP ?? 0)")
             _ = submitTickFrames(want0: s == 0, sync0: s == 0, want1: s == 1, sync1: s == 1)
         }
     }

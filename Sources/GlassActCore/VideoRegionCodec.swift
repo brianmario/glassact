@@ -43,8 +43,13 @@ public protocol VideoRegionEncoder: AnyObject {
     func setBitrateCap(_ bitsPerSecond: Int?)
     /// Ceiling on frame QP: the encoder may not quantize coarser than this
     /// (a quality floor that overrides the bitrate target); nil = the
-    /// encoder's own default. Runtime. Default no-op (the mock rig ignores it).
+    /// encoder's own default. Runtime, but see `pendingMaxFrameQPChange`.
+    /// Default no-op (the mock rig ignores it).
     func setMaxFrameQP(_ qp: Int?)
+    /// How far the last ceiling set is above the one the running stream encodes under, when only a new
+    /// encoder can follow it: positive is looser, negative sharper, 0 nothing to follow. Default 0:
+    /// only VideoToolbox's HEVC needs a new encoder.
+    var pendingMaxFrameQPChange: Int { get }
     /// Prefer smooth motion on a thin link (§4.6): the encoder's own trade
     /// of quality for frames, on top of the frame-QP ceiling the engine
     /// already set. Runtime. Default no-op: HEVC's trade is that ceiling
@@ -134,6 +139,7 @@ public extension VideoRegionEncoder {
     func setQualityLevel(_ level: Int) {}
     func setBitrateCap(_ bitsPerSecond: Int?) {}
     func setMaxFrameQP(_ qp: Int?) {}
+    var pendingMaxFrameQPChange: Int { 0 }
     func setSmoothMotion(_ on: Bool) {}
     func setPreferSharpness(_ on: Bool) {}
     @discardableResult

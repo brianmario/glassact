@@ -66,8 +66,10 @@ public struct HostStats: Sendable {
     /// sustained Tier-2 GPU compute overload (`stepDownOverloadedGSC4`, §4.6).
     public var videoCodecStepDowns = 0
     /// Live encoders restarted in place to follow a changed latency preference
-    /// (`followLatencyPriority`).
+    /// (`followEncoderSettings`).
     public var videoLatencyRestarts = 0
+    /// The same, to follow a changed frame-QP ceiling alone.
+    public var videoCeilingRestarts = 0
     /// Submit → delivery time of encoded frames, summed (with `clock`;
     /// virtual-time rigs record 0), and how many.
     public var videoEncodeUSSum: UInt64 = 0
@@ -2063,10 +2065,11 @@ public final class HostEngine: @unchecked Sendable {
                                    reports: linkReports) {
                 updateSmoothFloor()
             }
-            followLatencyPriority(nowUS: nowUS)
             // A region that formed before AV1 was allowed (a session starts without room) or
             // ready (its kernels compiling) moves to it: a moving screen never dissolves.
             upgradeRegionCodec(nowUS: nowUS)
+            // (after it: an encoder it just replaced has the settings already)
+            followEncoderSettings(nowUS: nowUS)
         }
     }
 

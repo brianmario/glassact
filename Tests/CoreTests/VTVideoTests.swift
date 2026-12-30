@@ -197,17 +197,24 @@ import GlassActTestSupport
         encoder.stop()
     }
 
-    @Test func maxFrameQPChangesAtRuntime() {
+    @Test func aRunningStreamRestartsForANewMaxFrameQP() {
         let encoder = VTHEVCRegionEncoder(callbackQueue: DispatchQueue(label: "vt.qp.test"))
         #expect(encoder.start(width: 640, height: 360) { _, _, _ in })
         #expect(encoder.maxFrameQPAccepted, "the default ceiling applies at start")
         encoder.setMaxFrameQP(HostEngine.sharpMaxFrameQP)
         #expect(encoder.maxFrameQP == HostEngine.sharpMaxFrameQP)
-        #expect(encoder.maxFrameQPAccepted, "VideoToolbox takes the change mid-session")
+        #expect(encoder.pendingMaxFrameQPChange == 0, "nothing encoded yet: this stream takes it")
+        let frame = [UInt8](repeating: 128, count: 640 * 360 * 4)
+        frame.withUnsafeBytes { encoder.encode(bgra: $0, forceSync: true, timeUS: 0) }
+        #expect(encoder.pendingMaxFrameQPChange == 0)
         encoder.setMaxFrameQP(nil)
         #expect(encoder.maxFrameQP == VTHEVCRegionEncoder.defaultMaxFrameQP)
-        #expect(encoder.maxFrameQPAccepted)
+        #expect(encoder.pendingMaxFrameQPChange == VTHEVCRegionEncoder.defaultMaxFrameQP - HostEngine.sharpMaxFrameQP, "a running stream has to restart")
+        encoder.setMaxFrameQP(HostEngine.sharpMaxFrameQP)
+        #expect(encoder.pendingMaxFrameQPChange == 0, "back to what it runs with")
+        encoder.setMaxFrameQP(nil)
         encoder.stop()
+        #expect(encoder.pendingMaxFrameQPChange == 0, "nothing runs")
     }
 
     @Test func av1ConfigAndTenBitHardwareProbeAgree() throws {
