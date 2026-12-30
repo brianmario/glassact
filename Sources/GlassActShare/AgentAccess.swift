@@ -62,7 +62,7 @@ public final class InMemoryAgentPolicyStore: AgentPolicyStore, @unchecked Sendab
 /// an agent) or the agent side of a person's viewer (its input arrives flagged
 /// `InputFlags.agent`). Rules:
 /// - a key approved View Only sends no input, clipboard or window changes;
-/// - agent input needs Allow Agent Control on (Options › Agents), the
+/// - agent input needs Allow Agent Control on (Settings › Agents), the
 ///   session not paused, and the agent time limit not reached;
 /// - the person at this Mac always wins: agent input waits while they're
 ///   using the mouse or keyboard;

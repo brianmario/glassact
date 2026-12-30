@@ -74,8 +74,8 @@ hasn't merged yet, or a Mac no one has tested on.
    ```
    That should still name the last full release.
 
-How testers update (**Pre-release Updates** in the Host menu or Viewer ›
-Settings › Updates):
+How testers update (**Pre-release updates** in Host › Settings › General
+or Viewer › Settings › Updates):
 - **Off:** full releases only. If currently running an `-rc` build, stays on
   it until the next full release ships instead of offering further RCs.
 - **Until Next Full Release:** default when launching an `-rc` build with no
