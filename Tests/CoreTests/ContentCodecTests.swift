@@ -22,10 +22,20 @@ import GlassActTestSupport
             inner.start(width: width, height: height, onFrame: onFrame)
         }
         func encode(bgra: UnsafeRawBufferPointer, forceSync: Bool, timeUS: UInt64) {
+            if !encoding { (encoding, sessionQP, sessionLatency) = (true, qp, latency) }
             if !script.holds { inner.encode(bgra: bgra, forceSync: forceSync, timeUS: timeUS) }
         }
-        func setMaxFrameQP(_ qp: Int?) { script.maxFrameQP = qp }
-        func stop() { inner.stop() }
+        // As VideoToolbox: HEVC keeps what its first frame had.
+        var qp: Int?, latency = false, sessionQP: Int?, sessionLatency = false, encoding = false, stopped = false
+        func setMaxFrameQP(_ qp: Int?) { script.maxFrameQP = qp; self.qp = qp }
+        var pendingMaxFrameQPChange: Int {
+            codecID == VideoCodec.hevc && encoding && !stopped ? (qp ?? 34) - (sessionQP ?? 34) : 0
+        }
+        func setLatencyPriority(_ on: Bool) -> Bool {
+            latency = on
+            return codecID == VideoCodec.hevc && encoding && !stopped && on != sessionLatency
+        }
+        func stop() { stopped = true; inner.stop() }
     }
 
     final class AnyIDDecoder: VideoRegionDecoder {
@@ -187,6 +197,7 @@ import GlassActTestSupport
         s.prefer(smooth: false)
         s.play(ms: 1200, dense: true)
         #expect(s.codec == Self.gsc4 && s.swaps == 1, "by the codec upgrade")
+        #expect(s.script.made == [Self.gsc4, Self.hevc, Self.gsc4], "one sync frame, not two")
     }
 
     /// The same cost a frame is too much at 60 captures a second and fine at 20; a film's 24 are

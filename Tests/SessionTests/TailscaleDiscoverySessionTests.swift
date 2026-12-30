@@ -307,6 +307,40 @@ struct TailscaleDiscoverySessionTests {
         #expect(outcome2 == .selected(cands[1]))
     }
 
+    /// A session over Tailscale is lost and no probe answers: the redials begin with the address that
+    /// carried it, not the LAN one listed first, and still go round all of them.
+    @Test @MainActor func redialsAfterALostSessionBeginWithTheAddressThatCarriedIt() async {
+        let cands: [HostDialPlan.Candidate] = [
+            .init(endpoint: HostEndpoint(host: "192.168.1.9", port: 4433), boundInterfaceIndex: 7),
+            .init(endpoint: HostEndpoint(host: "studio.local", port: 4433)),
+            .init(endpoint: HostEndpoint(host: "100.88.1.9", port: 4433), isTailscale: true),
+            .init(endpoint: HostEndpoint(host: "192.168.1.44", port: 4433), boundInterfaceIndex: 7),
+        ]
+        func order(_ lastWorking: HostEndpoint?) -> [HostDialPlan.Candidate?] {
+            (1...5).map { HostDialPlan.candidate(forAttempt: $0, in: cands, lastWorking: lastWorking) }
+        }
+        #expect(order(cands[2].endpoint) == [cands[2], cands[0], cands[1], cands[3], cands[2]])
+        #expect(order(cands[0].endpoint) == [cands[0], cands[1], cands[2], cands[3], cands[0]])
+        #expect(order(cands[3].endpoint) == [cands[3], cands[0], cands[1], cands[2], cands[3]])
+        #expect(order(nil) == [cands[0], cands[1], cands[2], cands[3], cands[0]])
+        #expect(order(HostEndpoint(host: "10.0.0.5", port: 4433)) == order(nil), "an address no longer known")
+
+        let clock = ManualClock()
+        var outcome: HostDialPlan.SelectOutcome?
+        HostDialPlan.selectBestCandidate(
+            candidates: cands,
+            pinnedFingerprint: Self.fpStudio,
+            lastWorking: cands[2].endpoint,
+            probe: { _, _, _, _, done in
+                done(.init(response: nil, hostFingerprint: nil, hostKeyMismatch: false, error: "timed out"))
+            },
+            schedule: clock.timer,
+            completion: { outcome = $0 }
+        )
+        await clock.advance(ms: 0)
+        #expect(outcome == .selected(cands[2]))
+    }
+
     @Test @MainActor func sessionPathMonitorProbesOncePerNetworkAndCutsOverFromTailnetToLAN() async {
         // 1. Direct-LAN session stays completely inert (`0` probes, `INV-10`).
         final class Counter: @unchecked Sendable {

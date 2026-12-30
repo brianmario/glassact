@@ -1254,7 +1254,9 @@ first negotiated codec whose encoder starts; START carries its id.
   pipelining that overlaps frame $N$'s CPU `StripWorkerPool` rANS serialization
   with frame $N+1$'s GPU compute command buffers (a slot is reserved from before
   its frame is prepared until that frame's rANS stage is over, so frame $N+2$
-  waits rather than overwrite a frame still queued; plus dynamic `pal_pool_cap`
+  waits rather than overwrite a frame still queued; if that stage fails, the frame and
+  any already prepared from it are delivered empty, and the next one is a key frame,
+  because the encoder's reference holds a picture the Viewer never got; plus dynamic `pal_pool_cap`
   sizing and wrap-safe `bump_alloc_*` pool guards), and pools its `GGSCMetalEncoder`
   (`MetalEncoderSession::reset`, `< 10 µs`, zero allocations per `INV-7`) plus its
   3-slot page-aligned input ring across region dissolves and Rung 1 restarts at
@@ -1793,7 +1795,13 @@ saving (BENCHMARKS "AV1 back, as a Viewer opt-in").
 - Large region frames (`≥ 1 MiB`) copy BGRA into the pooled `CVPixelBuffer` in
   8 parallel bands (`DispatchQueue.concurrentPerform`, single contiguous
   `copyMemory` per band when `dstStride == width * 4`).
-- `MaxAllowedFrameQP = 34` is the quality floor.
+- `MaxAllowedFrameQP = 34` is the quality floor. VideoToolbox reads it at a
+  stream's first frame only: set later, it returns success and changes nothing.
+  When the ceiling moves (below), a live region follows within a second by
+  restarting its encoder in place (`restartsForCeiling`): always for a looser
+  ceiling, and for a sharper one only while the link hasn't shown itself under
+  20 Mbit/s and never under Prefer Smooth Motion. Otherwise the region's next
+  stream takes it.
 - Bitrate is set by `VideoRateController` (§4.9). Quality levels 0–3 step it
   by about 0.66× each.
 
@@ -1850,7 +1858,7 @@ clear.
     scrolls (BENCHMARKS "HEVC: quality or latency").
   - VideoToolbox only reads them at a stream's start. A live region follows a
     changed preference within a second by restarting its encoder in place
-    (`followLatencyPriority`: a new VIDEO_START and sync frame, no dissolve).
+    (`followEncoderSettings`: a new VIDEO_START and sync frame, no dissolve).
   - `GSC4` follows the same call without a restart. With Prefer Smooth Motion at
     most 2 frames wait in its encoder, where Tier 0 allows 3, but only while it
     is behind (`GSCBacklog`: encode time over 16.7 ms a frame, summed; behind
@@ -3039,7 +3047,8 @@ All connections:
   every other LAN literal that hasn't answered is therefore probed, once more or
   for the first time, for at most 60 ms, and the shortest round trip wins. Each
   race writes one `dial_race` line to the Viewer's log. Across
-  `ReconnectPolicy` attempts, fallback dials rotate across all known candidates, and
+  `ReconnectPolicy` attempts, fallback dials (no probe answered) rotate across all known
+  candidates, starting with the address that carried the session just lost, and
   `QUICServer.adoptSession` lets the *same* authenticated Viewer certificate
   supersede its own stale established session immediately so walk-out-the-door
   `LAN → Tailnet` reconnects complete in 1 RTT without waiting out the dead LAN

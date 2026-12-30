@@ -103,6 +103,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var preflightInProgress = false
     private var cancelPreflight: (@Sendable () -> Void)?
     private var currentReconnectAttempt = 1
+    /// The address that carried this session, for the redials after it is lost.
+    private var lastWorkingEndpoint: HostEndpoint?
     private var pendingAdvertisedEndpoints: [WireHostEndpoint] = []
     private var sessionPathMonitor: SessionPathMonitor?
     /// This Connect already asked the host how new viewers get in (§3.9);
@@ -583,6 +585,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         cancelPreflight = nil
         preflightInProgress = false
         currentReconnectAttempt = 1
+        lastWorkingEndpoint = nil
         pendingAdvertisedEndpoints.removeAll()
         sessionPathMonitor?.stop()
         sessionPathMonitor = nil
@@ -996,6 +999,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 candidates: candidates,
                 pinnedFingerprint: fingerprint,
                 fallbackAttempt: currentReconnectAttempt,
+                lastWorking: lastWorkingEndpoint,
                 cancellableProbe: EndpointProber.liveCancellable(identity: viewerIdentity)
             ) { [weak self] outcome in
                 guard let self, self.dialTicket == ticket else { return }
@@ -1012,7 +1016,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 }
             }
         } else {
-            let candidate = HostDialPlan.candidate(forAttempt: currentReconnectAttempt, in: candidates)
+            let candidate = HostDialPlan.candidate(forAttempt: currentReconnectAttempt, in: candidates,
+                                                   lastWorking: lastWorkingEndpoint)
                 ?? HostDialPlan.Candidate(endpoint: HostEndpoint(host: host, port: port))
             beginSessionDial(candidate: candidate, fingerprint: fingerprint)
         }
@@ -1406,6 +1411,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         cancelPreflight = nil
         preflightInProgress = false
         currentReconnectAttempt = 1
+        lastWorkingEndpoint = nil
         pendingAdvertisedEndpoints.removeAll()
         sessionPathMonitor?.stop()
         sessionPathMonitor = nil
@@ -2393,6 +2399,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         model.phase = .inSession
         model.stopTailnetPresence()
         currentReconnectAttempt = 1
+        lastWorkingEndpoint = HostEndpoint(host: dialHost, port: dialPort)
         model.host = dialHost
         model.port = String(dialPort)
         let observedGSC4: Bool? = controller.hostSupportsGSC4()
@@ -2522,6 +2529,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 guard let self, let controller, self.controller === controller else { return }
                 self.dialHost = newEndpoint.host
                 self.dialPort = newEndpoint.port
+                self.lastWorkingEndpoint = newEndpoint
                 self.model.host = newEndpoint.host
                 self.model.port = String(newEndpoint.port)
                 if !fp.isEmpty {

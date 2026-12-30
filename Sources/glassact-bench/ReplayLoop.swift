@@ -1013,7 +1013,7 @@ func cmdReplayLoop(_ reader: ScapReader, traceName: String, opts: Options) throw
     sync requests \(viewer.stats.videoSyncRequests) (answered \(host.stats.videoSyncRequestSyncs))  \
     gate skips: backlog \(host.stats.videoBacklogSkips) pacing \(host.stats.videoPacingSkips) encoder-full \(host.stats.videoEncoderFullSkips)  \
     link: \(host.linkReports) reports, capacity \(String(format: "%.2f", Double(host.linkCapacityBytesPerSecond * 8) / 1e6)) Mbit/s  \
-    regions without AV1 (thin link) \(host.stats.videoRegionsWithoutAV1)  codec upgrades \(host.stats.videoCodecUpgrades)\(host.stats.videoCodecStepDowns > 0 ? "  step-downs \(host.stats.videoCodecStepDowns)" : "")\(host.stats.videoContentSwaps > 0 ? "  content swaps \(host.stats.videoContentSwaps)" : "")  \
+    regions without AV1 (thin link) \(host.stats.videoRegionsWithoutAV1)  codec upgrades \(host.stats.videoCodecUpgrades)\(host.stats.videoCodecStepDowns > 0 ? "  step-downs \(host.stats.videoCodecStepDowns)" : "")\(host.stats.videoCeilingRestarts > 0 ? "  ceiling restarts \(host.stats.videoCeilingRestarts)" : "")\(host.stats.videoContentSwaps > 0 ? "  content swaps \(host.stats.videoContentSwaps)" : "")  \
     auto-scale \(autoScaleUS.map { String(format: "at %.1f s", Double($0) / 1e6) } ?? "never")  \
     \(host.stats.videoStreamAborts > 0 || host.stats.videoRung2Fallbacks > 0 ? "aborts \(host.stats.videoStreamAborts) (rung1 \(host.stats.videoRung1Recoveries) rung2 \(host.stats.videoRung2Fallbacks) restarts \(host.stats.videoStallRestarts))  " : "")\
     gate at end: rate \(String(format: "%.2f", Double(host.videoRate.rate * 8) / 1e6)) Mbit/s, \
@@ -1272,6 +1272,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
         inner.setBitrateCap(cap)
     }
     func setMaxFrameQP(_ qp: Int?) { inner.setMaxFrameQP(qp ?? pipeline.defaultMaxFrameQP) }
+    var pendingMaxFrameQPChange: Int { inner.pendingMaxFrameQPChange }
     func setSmoothMotion(_ on: Bool) { inner.setSmoothMotion(on) }
     func setPreferSharpness(_ on: Bool) { inner.setPreferSharpness(on) }
     func setReducedFrames(_ allowed: Bool) { inner.setReducedFrames(allowed) }

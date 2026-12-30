@@ -438,10 +438,17 @@ public enum HostDialPlan {
 
     /// Picks the fallback candidate for 1-based `attempt` during `ReconnectPolicy` retries,
     /// rotating across all known endpoints so reconnects never stall on one dead interface.
-    public static func candidate(forAttempt attempt: Int, in candidates: [Candidate]) -> Candidate? {
+    /// `lastWorking`, the address that carried the session just lost, goes first: `candidates` puts
+    /// LAN addresses ahead of it, and dialing a dead one costs the whole connect timeout.
+    public static func candidate(forAttempt attempt: Int, in candidates: [Candidate],
+                                 lastWorking: HostEndpoint? = nil) -> Candidate? {
         guard !candidates.isEmpty else { return nil }
         let idx = (max(1, attempt) - 1) % candidates.count
-        return candidates[idx]
+        guard let lastWorking,
+              let first = candidates.firstIndex(where: { $0.endpoint.normalizedKey == lastWorking.normalizedKey })
+        else { return candidates[idx] }
+        // The rest keep their order behind it.
+        return candidates[idx == 0 ? first : idx <= first ? idx - 1 : idx]
     }
 
     /// Runs `work` after `seconds`, unless it was cancelled by then.
@@ -462,8 +469,8 @@ public enum HostDialPlan {
     /// full-MTU (`1,200 B`) `SignInClient(.query)` probes before opening the session transport,
     /// staggering secondary LAN candidates and cancelling losing in-flight probes and timers as
     /// soon as a winner finishes (or when the returned cancellation closure is invoked).
-    /// Falls back cleanly to `candidates[fallbackIndex]` if the Host is an older pre-`26.12.7`
-    /// build without `glassact-signin` or if all preflight probes time out (§12).
+    /// Falls back cleanly to `candidate(forAttempt:in:lastWorking:)` if the Host is an older
+    /// pre-`26.12.7` build without `glassact-signin` or if all preflight probes time out (§12).
     ///
     /// The first answer wins, with one exception: the order and timing of the probes can favour the
     /// slower of a Host's LAN paths. Its Wi-Fi address may come first in the list, or the wired
@@ -477,6 +484,7 @@ public enum HostDialPlan {
         candidates: [Candidate],
         pinnedFingerprint: String,
         fallbackAttempt: Int = 1,
+        lastWorking: HostEndpoint? = nil,
         lanHeadStartSeconds: Double = 0.15,
         tailscaleIPv6DelaySeconds: Double = 0.05,
         probeTimeoutSeconds: Double = 1.4,
@@ -485,7 +493,7 @@ public enum HostDialPlan {
         schedule: @escaping TimerFn = HostDialPlan.dispatchTimer,
         completion: @escaping @MainActor (SelectOutcome) -> Void
     ) -> (@Sendable () -> Void) {
-        guard let fallback = candidate(forAttempt: fallbackAttempt, in: candidates) else {
+        guard let fallback = candidate(forAttempt: fallbackAttempt, in: candidates, lastWorking: lastWorking) else {
             return {}
         }
         let runProbe: CancellableEndpointProbeFn
