@@ -11,6 +11,10 @@
 //                 -> Pass 3B (Odd B8 Checkerboard) -> Pass 4 (O(1) Pin-Drop Inter IBC)
 //   CB 1 (Key):   Entire Key Frame in ONE command buffer (Ingest+Solid -> O(1) Pin-Drop Key IBC
 //                 -> Coarse -> Intra32 -> MB16 -> B8 -> Pass 3B Odd -> Pass 4 Key IBC commit)
+//
+// Loop exits: a loop with barriers in it, or in a kernel that commits a block after it, leaves by `break`
+// to one place, never by `return`. On an M5 Ultra, threads leaving a loop with several exits skipped the
+// code after it, so blocks kept a previous frame's decision and pixels. An M4 Pro never did.
 
 // --- Context IDs matching `codec.rs` ---
 constant uint CTX_SB32_MODE     = 0u;
@@ -3000,6 +3004,7 @@ inline void tg_search_motion_mt(
         : (effort_fast
             ? ((n == 8u) ? min(u.num_gmvs, 2u) : ((n == 16u) ? min(u.num_gmvs, 3u) : min(u.num_gmvs, 4u)))
             : ((n == 8u) ? min(u.num_gmvs, 4u) : ((n == 16u) ? min(u.num_gmvs, 5u) : min(u.num_gmvs, 6u))));
+    bool settled = false; // One loop exit: see "Loop exits" at the top of this file.
     #pragma clang loop unroll(disable)
     for (uint gi = g_start; gi < g_cap; ++gi) {
         GpuGlobalMv g = u.gmvs[gi];
@@ -3019,10 +3024,12 @@ inline void tg_search_motion_mt(
             if (best_sse <= q_noise_sse) {
                 out_base_idx = best_base; out_dx_q = 0; out_dy_q = 0;
                 out_ridx = best_ridx; out_vx = best_vx; out_vy = best_vy;
-                return;
+                settled = true;
+                break;
             }
         }
     }
+    if (settled) return;
 
     uint base_ridx = best_ridx;
     int base_gx = (best_base == 15u) ? 0 : int(u.gmvs[best_base].gx_q);
@@ -7196,6 +7203,7 @@ kernel void k_enc_sb32_prescreen_and_init(
     uint eff_gmvs = ((u.enable_flags & EF_REFINE_PASS) == 0u) ? u.num_gmvs : 0u;
     uint cur_r0  = (full_32 && eff_gmvs > 0u) ? cur_bgr[y0 * u.width + x0 + tid] : 0u;
     uint cur_r16 = (full_32 && eff_gmvs > 0u) ? cur_bgr[(y0 + 16u) * u.width + x0 + tid] : 0u;
+    bool decided = false; // One loop exit: see "Loop exits" at the top of this file.
     for (uint gi = 0u; gi < eff_gmvs; ++gi) {
         GpuGlobalMv g = u.gmvs[gi];
         if ((int(g.gx_q) & 3) == 0 && (int(g.gy_q) & 3) == 0) {
@@ -7258,10 +7266,12 @@ kernel void k_enc_sb32_prescreen_and_init(
                     sb32_dec[sb_idx] = d;
                     atomic_fetch_add_explicit(&counters[CNT_EXACT_REF_BASE + uint(g.ridx)], 1u, memory_order_relaxed);
                 }
-                return;
+                decided = true;
+                break;
             }
         }
     }
+    if (decided) return;
 
     bool lossless = (u.enable_flags & EF_LOSSLESS) != 0u;
     // Deferred single-SIMD `src_bgr_dpb -> cur_ycc` + exact `solid_sse` ONLY on SBs that fail exact GlobalSkip!
@@ -8760,6 +8770,7 @@ kernel void k_enc_mb16_pass2b(
             }
         }
         if (full_16) {
+            bool decided = false; // One loop exit: see "Loop exits" at the top of this file.
             for (uint gi = 0u; gi < u.num_gmvs; ++gi) {
                 GpuGlobalMv g = u.gmvs[gi];
                 if ((int(g.gx_q) & 3) == 0 && (int(g.gy_q) & 3) == 0) {
@@ -8816,10 +8827,12 @@ kernel void k_enc_mb16_pass2b(
                             mb16_dec[mi] = d;
                             atomic_fetch_add_explicit(&counters[CNT_EXACT_REF_BASE + uint(g.ridx)], 1u, memory_order_relaxed);
                         }
-                        return;
+                        decided = true;
+                        break;
                     }
                 }
             }
+            if (decided) return;
         }
     }
 
@@ -9505,6 +9518,7 @@ kernel void k_enc_b8_pass2b(
                 return;
             }
         }
+        bool decided = false; // One loop exit: see "Loop exits" at the top of this file.
         for (uint gi = 0u; gi < u.num_gmvs; ++gi) {
             GpuGlobalMv g = u.gmvs[gi];
             if ((int(g.gx_q) & 3) == 0 && (int(g.gy_q) & 3) == 0) {
@@ -9570,10 +9584,12 @@ kernel void k_enc_b8_pass2b(
                         d.off_co = -1; d.off_cg = -1; d.rd_cost = 0.0f;
                         b8_dec[bi] = d;
                     }
-                    return;
+                    decided = true;
+                    break;
                 }
             }
         }
+        if (decided) return;
     }
 
     // Key-frame Odd B8 without IBC candidate or cache: skip cur_ycc load & defer straight to Pass 3B
@@ -9648,6 +9664,7 @@ kernel void k_enc_b8_pass2b(
     uint st4_mode = INTRA_COARSE_SMOOTH;
 
     // Single lexical `tg_mc_block_qpel`, `tg_encode_resid_8_rt_mt`, and `tg_fit_palette_8x8` site across all B8 stages!
+    bool decided = false; // One loop exit: see "Loop exits" at the top of this file.
     #pragma clang loop unroll(disable)
     for (uint stage = 0u; stage < 7u; ++stage) {
         bool run_mc = false;
@@ -9695,7 +9712,8 @@ kernel void k_enc_b8_pass2b(
                             wl_b8_ibc[p] = bi;
                             bump_indirect_1(indirect, IND_PASS4_IBC);
                         }
-                        return;
+                        decided = true;
+                        break;
                     }
                     tg_predict_coarse_block(coarse_y,  u.bw, u.bh, 0u, x0, y0, 8u, INTRA_COARSE_FLAT, tg_py,  tid);
                     tg_predict_coarse_block(coarse_co, u.bw, u.bh, 1u, x0, y0, 8u, INTRA_COARSE_FLAT, tg_pco, tid);
@@ -9756,7 +9774,8 @@ kernel void k_enc_b8_pass2b(
                                 best_d.mv_dx = short(cslot); best_d.mv_dy = 0; best_d.rd_cost = ccost;
                                 b8_dec[bi] = best_d;
                             }
-                            return;
+                            decided = true;
+                            break;
                         }
                     }
                 }
@@ -9929,7 +9948,8 @@ kernel void k_enc_b8_pass2b(
                         wl_b8_ibc[p] = bi;
                         bump_indirect_1(indirect, IND_PASS4_IBC);
                     }
-                    return;
+                    decided = true;
+                    break;
                 }
             } else if (stage == 2u) {
                 inter_fast_cost = rr.sse + u.lambda * (st2_mv_bits + sym_cost(lut, CTX_HAS_RESID, 1u) + rr.bits);
@@ -10016,7 +10036,8 @@ kernel void k_enc_b8_pass2b(
                     bump_indirect_1(indirect, IND_PASS3B_ODD8);
                 }
             }
-            return;
+            decided = true;
+            break;
         }
 
         if (run_pal) {
@@ -10072,7 +10093,8 @@ kernel void k_enc_b8_pass2b(
                                 ready[bi] = 1u;
                                 b8_dec[bi] = best_d;
                             }
-                            return;
+                            decided = true;
+                            break;
                         }
                     }
                 }
@@ -10080,6 +10102,7 @@ kernel void k_enc_b8_pass2b(
             if (pal_early) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+    if (decided) return;
 
     bool commit_b8 = has_coarse || (have_best && (best_cost <= u.lambda * 10.0f || best_cost <= intra_proxy * 1.02f));
     if (commit_b8) {
