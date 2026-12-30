@@ -3017,7 +3017,8 @@ All connections:
   every other LAN literal that hasn't answered is therefore probed, once more or
   for the first time, for at most 60 ms, and the shortest round trip wins. Each
   race writes one `dial_race` line to the Viewer's log. Across
-  `ReconnectPolicy` attempts, fallback dials rotate across all known candidates, and
+  `ReconnectPolicy` attempts, fallback dials (no probe answered) rotate across all known
+  candidates, starting with the address that carried the session just lost, and
   `QUICServer.adoptSession` lets the *same* authenticated Viewer certificate
   supersede its own stale established session immediately so walk-out-the-door
   `LAN → Tailnet` reconnects complete in 1 RTT without waiting out the dead LAN
