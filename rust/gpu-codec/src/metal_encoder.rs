@@ -1067,6 +1067,11 @@ pub struct MetalEncoderSession {
     lossless_max_wake_sbs: u32,
     lossless_wake_cursor: usize,
     last_sb_non_exact: u32,
+    /// Blocks the last frame's GPU passes left without a decision (none, unless the GPU faulted).
+    undecided_blocks: usize,
+    /// Tests: lose the next frame's first decision, as a faulting GPU does.
+    #[cfg(test)]
+    lose_next_decision: bool,
     frame_index: usize,
 
     // Persistent unified-memory GPU buffers (zero steady-state allocs)
@@ -1225,6 +1230,9 @@ impl MetalEncoderSession {
             lossless_max_wake_sbs: 0,
             lossless_wake_cursor: 0,
             last_sb_non_exact: 0,
+            undecided_blocks: 0,
+            #[cfg(test)]
+            lose_next_decision: false,
             frame_index: 0,
             sync_slot: MetalRansSlot::new(),
             sync_rans_scratch: RansPayloadScratch::new(),
@@ -2749,6 +2757,10 @@ impl MetalEncoderSession {
             refresh_mask |= 1u8 << GOLDEN_REF;
         }
         let global_mvs = &global_mvs_buf[..global_mvs_len];
+        #[cfg(test)]
+        if std::mem::take(&mut self.lose_next_decision) {
+            self.sb32_dec.as_mut_slice::<GpuSb32Dec>(1)[0].kind = SB32_UNDECIDED;
+        }
 
         let breakdown = if let Some(slot_lock) = async_slot {
             let mut slot = slot_lock
@@ -2786,14 +2798,24 @@ impl MetalEncoderSession {
                 global_mvs,
                 compute_breakdown,
             );
-            let pool = &mut self.strip_pool;
-            sync_slot.finish_with(&mut self.sync_rans_scratch, |n, ctx, f| {
-                pool.dispatch(n, ctx, f)
-            });
+            if self.undecided_blocks == 0 {
+                let pool = &mut self.strip_pool;
+                sync_slot.finish_with(&mut self.sync_rans_scratch, |n, ctx, f| {
+                    pool.dispatch(n, ctx, f)
+                });
+            }
             self.sync_slot = sync_slot;
             bd
         };
         let cpu_serialize_s = t_ser.elapsed().as_secs_f64();
+        // Fail the frame before the patch cache and references take it: the caller starts over on a
+        // key frame, which resets both.
+        if self.undecided_blocks > 0 {
+            return Err(format!(
+                "GPU left {} blocks undecided",
+                self.undecided_blocks
+            ));
+        }
 
         // Deterministic end-of-frame PatchCache update (exact mirror of DecoderSession!)
         let t_cache = Instant::now();
@@ -3542,6 +3564,7 @@ impl MetalEncoderSession {
         slot.tree_rows_used = 0;
         slot.coarse_rows_used = 0;
         slot.static_done = false;
+        self.undecided_blocks = 0;
 
         let mut breakdown = FrameModeBreakdown {
             global_mvs: if compute_breakdown {
@@ -3675,6 +3698,7 @@ impl MetalEncoderSession {
             }
             .min(sb64_rows);
             let next_row = AtomicUsize::new(0);
+            let undecided = AtomicUsize::new(0);
             let mut strip_counts = [[0u64; TOTAL_FLAT_SYMS]; MAX_STRIP_THREADS];
             let mut strip_bds: [FrameModeBreakdown; MAX_STRIP_THREADS] =
                 std::array::from_fn(|_| FrameModeBreakdown::default());
@@ -3684,6 +3708,7 @@ impl MetalEncoderSession {
 
             struct TreeStealCtx<'a> {
                 next_row: &'a AtomicUsize,
+                undecided: &'a AtomicUsize,
                 sb64_rows: usize,
                 sb64_cols: usize,
                 sb_cols: usize,
@@ -3739,7 +3764,7 @@ impl MetalEncoderSession {
                         syms: &mut local_syms,
                         counts: local_cnts,
                     };
-                    emit_sb64_row_range(
+                    let undecided = emit_sb64_row_range(
                         r,
                         r + 1,
                         ctx.sb64_cols,
@@ -3762,6 +3787,9 @@ impl MetalEncoderSession {
                         &mut local_ins,
                         local_keep,
                     );
+                    if undecided > 0 {
+                        ctx.undecided.fetch_add(undecided, Ordering::Relaxed);
+                    }
                     if ctx.enable_patch_cache && local_ins.len() > 1 {
                         local_ins.sort_unstable_by_key(|&(x, y)| (y, x));
                     }
@@ -3781,6 +3809,7 @@ impl MetalEncoderSession {
 
             let task_ctx = TreeStealCtx {
                 next_row: &next_row,
+                undecided: &undecided,
                 sb64_rows,
                 sb64_cols,
                 sb_cols,
@@ -3811,6 +3840,7 @@ impl MetalEncoderSession {
                 (&task_ctx as *const TreeStealCtx<'_>).cast(),
                 run_tree_worker,
             );
+            self.undecided_blocks = undecided.into_inner();
 
             if self.config.enable_patch_cache {
                 for r in 0..sb64_rows {
@@ -3851,7 +3881,7 @@ impl MetalEncoderSession {
                 syms: &mut slot.row_syms[0],
                 counts: &mut self.flat_counts,
             };
-            emit_sb64_row_range(
+            self.undecided_blocks = emit_sb64_row_range(
                 0,
                 sb64_rows,
                 sb64_cols,
@@ -3879,7 +3909,7 @@ impl MetalEncoderSession {
                 syms: &mut slot.flat_syms,
                 counts: &mut self.flat_counts,
             };
-            emit_sb64_row_range(
+            self.undecided_blocks = emit_sb64_row_range(
                 0,
                 sb64_rows,
                 sb64_cols,
@@ -4269,6 +4299,8 @@ fn mark_coarse_halo_rect(
     }
 }
 
+/// Emits the rows' tokens. Returns how many blocks the GPU left without a decision: their tokens
+/// are missing, so with any the frame can't be sent.
 #[allow(clippy::too_many_arguments)]
 fn emit_sb64_row_range(
     row_start: usize,
@@ -4292,7 +4324,8 @@ fn emit_sb64_row_range(
     breakdown: &mut FrameModeBreakdown,
     cache_inserts: &mut Vec<(usize, usize)>,
     coarse_keep_bits: &mut [u64],
-) {
+) -> usize {
+    let mut undecided = 0usize;
     let mut child_sbs: [usize; 4] = [0; 4];
     let mut mag_scratch = [0u8; 33 * 33];
     for sb64y in row_start..row_end {
@@ -4688,33 +4721,33 @@ fn emit_sb64_row_range(
                                                         }
                                                     }
                                                     B8_PALETTE => {
+                                                        let Some(pal) =
+                                                            pals.get(b8.off_y[0] as usize)
+                                                        else {
+                                                            undecided += 1;
+                                                            continue;
+                                                        };
                                                         em.push(CTX_B8_MODE, 5);
-                                                        emit_gpu_palette(
-                                                            em,
-                                                            &pals[b8.off_y[0] as usize],
-                                                        );
+                                                        emit_gpu_palette(em, pal);
                                                         breakdown.b8_palette += 1;
                                                         cache_inserts.push((bx * 8, by * 8));
                                                     }
-                                                    other => panic!(
-                                                        "undecided B8 kind {other} at ({bx}, {by})"
-                                                    ),
+                                                    _ => undecided += 1,
                                                 }
                                             }
                                         }
                                     }
-                                    other => {
-                                        panic!("undecided MB16 kind {other} at ({bx0}, {by0})")
-                                    }
+                                    _ => undecided += 1,
                                 }
                             }
                         }
                     }
-                    other => panic!("undecided SB32 kind {other} at ({sbx}, {sby})"),
+                    _ => undecided += 1,
                 }
             }
         }
     }
+    undecided
 }
 
 const fn make_diag_scan_arr<const M: usize, const MM: usize>() -> [u8; MM] {
@@ -6216,6 +6249,45 @@ mod tests {
                 f1.as_slice(),
                 "Metal decode of Metal q=1 inter frame must be bit-exact"
             );
+        }
+    }
+
+    /// A frame the GPU didn't finish fails instead of aborting the Host, one thread or many, and the
+    /// key frame after it decodes to the encoder's own picture.
+    #[test]
+    fn a_frame_with_an_undecided_block_fails_and_the_next_key_frame_recovers() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        for (w, h) in [(128usize, 96usize), (1280, 768)] {
+            let picture = |k: usize| -> Vec<u8> {
+                (0..w * h)
+                    .flat_map(|i| {
+                        let (x, y) = (i % w, i / w);
+                        [(x * k) as u8, (y * 3 + k) as u8, (x ^ y) as u8, 255]
+                    })
+                    .collect()
+            };
+            let mut enc = MetalEncoderSession::new_sized(EncoderConfig::default(), w, h).unwrap();
+            let mut dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+            let (key, _) = enc
+                .encode_bgra_strided_borrow(&picture(1), w * 4, w, h, true)
+                .unwrap();
+            dec.decode_frame(key).unwrap();
+
+            enc.lose_next_decision = true;
+            let lost = enc.encode_bgra_strided_borrow(&picture(2), w * 4, w, h, false);
+            assert!(lost.is_err(), "{w}x{h}: the frame must not be sent");
+
+            for (k, key) in [(3, true), (4, false)] {
+                let bytes = enc
+                    .encode_bgra_strided_borrow(&picture(k), w * 4, w, h, key)
+                    .unwrap()
+                    .0
+                    .to_vec();
+                let shown = dec.decode_frame(&bytes).unwrap();
+                assert_eq!(enc.recon_ycc(), shown, "{w}x{h} picture {k}");
+            }
         }
     }
 
