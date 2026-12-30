@@ -268,7 +268,7 @@ extension AuthorizedViewers.Entry {
 
     var symbol: String {
         if viewOnly { return "eye" }
-        return isAgent ? "cursorarrow.rays" : "laptopcomputer"
+        return isAgent ? "cursorarrow" : "laptopcomputer"
     }
 
     @MainActor func details(connected: Bool) -> String {

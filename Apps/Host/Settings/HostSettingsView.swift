@@ -24,9 +24,9 @@ enum HostSettingsPane: String, CaseIterable, Identifiable {
 
     var symbol: String {
         switch self {
-        case .sharing: "rectangle.on.rectangle"
+        case .sharing: "display"
         case .viewers: "person.2.fill"
-        case .agents: "cursorarrow.rays"
+        case .agents: "cursorarrow"
         case .media: "speaker.wave.2.fill"
         case .permissions: "hand.raised.fill"
         case .general: "gearshape.fill"
@@ -41,7 +41,8 @@ enum HostSettingsPane: String, CaseIterable, Identifiable {
         case .agents: .purple
         case .media: .pink
         case .permissions: .indigo
-        case .general, .developer: .gray
+        case .general: .gray
+        case .developer: Color(white: 0.32)
         }
     }
 }
@@ -95,7 +96,7 @@ struct HostSettingsView: View {
             Label {
                 Text(pane.title)
             } icon: {
-                SettingsIcon(symbol: pane.symbol, tint: pane.tint, size: 20)
+                SettingsIcon(symbol: pane.symbol, tint: pane.tint, size: 22)
             }
             if let warning = warning(pane) {
                 Spacer()
@@ -140,11 +141,21 @@ struct SettingsIcon: View {
     var size: CGFloat = 28
 
     var body: some View {
+        let tile = RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+        // Fitted to a box, not set by font size: a sidebar enlarges symbols
+        // that have one, and wide symbols would reach the tile's edges.
         Image(systemName: symbol)
-            .font(.system(size: size * 0.54, weight: .medium))
+            .resizable()
+            .fontWeight(.semibold)
+            .scaledToFit()
             .foregroundStyle(.white)
+            .frame(width: size * 0.66, height: size * 0.57)
             .frame(width: size, height: size)
-            .background(tint.gradient, in: RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
+            .background(tint.gradient, in: tile)
+            .overlay {
+                tile.strokeBorder(LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.05)],
+                                                 startPoint: .top, endPoint: .bottom), lineWidth: 0.5)
+            }
             .accessibilityHidden(true)
     }
 }
