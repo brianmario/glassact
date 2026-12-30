@@ -94,9 +94,9 @@ enum HostSettingsGallery {
                 // The sidebar's list sits inside a material, which doesn't draw this way.
                 guard let list = firstTable(in: view) else { return }
                 list.appearance = NSApp.effectiveAppearance
-                guard let rows = list.bitmapImageRepForCachingDisplay(in: list.bounds) else { return }
+                guard var rows = list.bitmapImageRepForCachingDisplay(in: list.bounds) else { return }
                 list.cacheDisplay(in: list.bounds, to: rows)
-                if NSApp.effectiveAppearance.name == .darkAqua { lightenText(in: rows) }
+                if NSApp.effectiveAppearance.name == .darkAqua { rows = lightenedText(in: rows) ?? rows }
                 var frame = list.convert(list.bounds, to: view)
                 if view.isFlipped { frame.origin.y = view.bounds.height - frame.maxY }
                 rows.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
@@ -108,17 +108,23 @@ enum HostSettingsGallery {
 
     /// Sidebar text is black in dark mode too until the window server puts it
     /// through the material's color filter. This stands in for that filter.
-    private static func lightenText(in rows: NSBitmapImageRep) {
-        for y in 0..<rows.pixelsHigh {
-            for x in 0..<rows.pixelsWide {
-                guard let color = rows.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
-                      color.alphaComponent > 0, color.brightnessComponent < 0.02,
-                      // setColor ignores a color from any other color space.
-                      let white = NSColor(white: 1, alpha: color.alphaComponent).usingColorSpace(rows.colorSpace)
-                else { continue }
-                rows.setColor(white, atX: x, y: y)
-            }
+    private static func lightenedText(in rows: NSBitmapImageRep) -> NSBitmapImageRep? {
+        guard let image = rows.cgImage, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: image.width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let count = image.width * image.height * 4
+        let bytes = data.bindMemory(to: UInt8.self, capacity: count)
+        for i in stride(from: 0, to: count, by: 4) where max(bytes[i], bytes[i + 1], bytes[i + 2]) < 6 {
+            // White, premultiplied by the pixel's own alpha.
+            for channel in 0..<3 { bytes[i + channel] = bytes[i + 3] }
         }
+        guard let lightened = context.makeImage() else { return nil }
+        let result = NSBitmapImageRep(cgImage: lightened)
+        result.size = rows.size
+        return result
     }
 
     /// Breadth first, so the sidebar's list comes before anything inside a pane.
