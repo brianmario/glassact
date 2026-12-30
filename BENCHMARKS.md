@@ -504,6 +504,47 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### `GSC4` on an M5 Ultra: threads skipped the code after a loop with two exits (2026-12-30)
+
+A Host on an M5 Ultra left marks on the Viewer's picture, and some frames failed to decode. In
+`k_enc_b8_pass2b`, a block's pixels and decision are written right after a loop that several
+`return`s and `break`s could leave. On that GPU, threads 16 to 31 of the 32 sometimes skipped that
+code, so the encoder's reference kept old pixels, or the frame carried an earlier frame's decision.
+Whether the chip or Apple's shader compiler is at fault isn't known. An M4 Pro never does it, and no
+other GPU was tested.
+
+Every loop with barriers or SIMD ops that a block depends on now ends by its own condition alone.
+Generated desktop frames, each decoded on the CPU and compared with the encoder's own picture, on an
+Apple M5 Ultra with nothing else using the GPU:
+
+| Bad frames | 3528×2142 | 256×160 |
+|---|---|---|
+| Before | 46 of 235 | not run without other GPU work |
+| No `return` in the loops, `break` kept | 8 of 980 | not run |
+| One exit | **0 of 1,099** | **0 of 4,639** |
+
+Waiting for other GPU work matters less than it seemed: before the change, small key frames failed
+in 292 of 6,788 with a matrix-multiply load running, but full-size frames failed without any. The
+final shader hasn't been run beside such a load. A 32-thread SIMD width, a fence before the commit
+and a device barrier each lowered the rate with that load running (26 to 36 bad of about 880) and none
+ended it.
+
+Output is byte-identical to before on an Apple M4 Pro: 14 traces, effort tiers 0 to 2, `q` 32, 12
+and 1, 8 frames each, and the 5K `photos` digest is unchanged (`0x0ca7ba4007f4825d`, 3,219,133 B).
+
+No speed change stands out, but the M4 Pro wasn't idle (load 10 to 13), so small ones could hide.
+`gpu-codec-bench --metal-enc --no-score --frames 30`, six runs each, order swapped between pairs,
+median (best) ms a frame:
+
+| 5K trace | Before | After |
+|---|---|---|
+| `photos`, `--q 28` | 22.9 (22.4) | 23.9 (21.8) |
+| movie, `--q 24` | 84.8 (76.6) | 74.9 (60.6) |
+
+The encoder also checks each block's decision before writing it (a reference, coefficient range or
+palette this frame can't have). Such a frame used to reach the Viewer, or stop the Host with a panic;
+now it isn't sent and the next is a key frame. Wrong pixels with a valid decision still pass.
+
 ### Prefer Smooth Motion: settle a still picture sooner (2026-12-30)
 
 Apple M4 Pro, macOS 27.3, Release `glassact-bench`, 5K 60 Hz, `replay --mode loop`, load 1.9–5.9 at each
