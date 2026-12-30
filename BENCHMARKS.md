@@ -210,6 +210,8 @@ the numbers and the reasoning.
 | idea | verdict | key number | entry |
 |---|---|---|---|
 | Persistent `GSC4` across quiescence + progressive `q = 1` (`qstep = 4`, `TX_IDTX`) in-stream bit-exact lossless settle (`ggsc_metal_encoder_set_lossless_wake_budget`, `CNT_SB_NON_EXACT`, honest `ackedHash == 0` preservation + `clearLossyPendingForExactOverlay`), zero-copy `GGSCExternalBuffer` + lazy `4 KiB` `bgra_in` (`112 B/px`) + 2-slot GPU/rANS overlap, Effort 1/2 `MB16`/`SB32` fast-splits & Pass-3B/`inter32` DPB parity fixes, and base-`Apple7` `GSC4` enabled up through 5K (`baseApple7HEVCPreferredPixels = 16.0 MP`) (`perf/gsc4-everywhere`) | kept (`WireVersion.current = 4` & `GSCC_VERSION = 1` unchanged; Tier-0 5K `photos` digest `0x0ca7ba4007f4825d` = `3,219,133 B` bit-exact; `0` `_MTL*` symbols in `libglassact_rust.a`; `INV-7` `0` steady-state allocs; `INV-8` byte-exact goldens) | **M4 Pro 5K (`5120×2880`):** `200 Mbit/s` LAN `ide` (`947 f`) **`5.41 MB` (`0 B` tiles, `−77.8 %` vs `24.40 MB` tile baseline, `g2g p50/p95 2 ms`, `960 ms` settle, `4.07 ms/f` GPU)**; LAN `photos` Tier 0 **`21.72 MB` (`0 B` tiles, `47.14 dB` `+1.05 dB`, `2,032 ms` settle)** & Effort 2 **`23.07 MB` (`−9.3 %` vs `25.43 MB`, `45.47 dB` `+0.95 dB`)**; `25 Mbit/s` WAN `scroll-win --fault-dissolve 150` **exact settle `5,800 → 2,416 ms` (`2.40×` faster)**; 5K `gpu-codec-bench --metal` Effort 1/2 **`11.38 / 11.28 ms/f` (`87.9 / 88.7 fps`, inter `113.2 / 114.7 fps`)**; 5K `60 Hz pace` `photos` Effort 1/2 **`56.3 fps` (`p95 72.6 → 37.6 ms` = `1.93×`)**; **Apple M1 iMac (`8`-core M1, `8`-core `Apple7` GPU, `16 GB`, `3682×2380` = `8.76 MP`):** `gpu-codec-bench` `ui_panel` Effort 0→2 **`419.7 → 58.7 ms/f` (`7.15×`, GPU `9.98×`)**, `ui_mixed` **`79.1 fps` (`−45.8 %` B)**, `ui_rects` **`88.3 fps`**; `60 Hz pace` `ui_mixed` **`58.0 fps` (`14.4 ms` p50 vs `18.9 ms` hardware `HEVC`, `−23.8 %`)**; `200 Mbit/s` LAN `ui_mixed` **`60.33 dB` (`+13.00 dB` vs `VT HEVC` `47.33 dB`, `0 B` tiles)** & `25 Mbit/s` WAN `ui_mixed` **settle `2,350 → 1,488 ms` (`1.58×`)** | [entry](#persistent-gsc4-progressive-q--1-lossless-settle-2-slot-gpurans-overlap-112-bpx-working-set-and-base-apple7-up-through-5k-2026-12-22) |
+| Prefer Smooth Motion settles a still `GSC4` picture after 300 ms in slices 60 ms apart (was 700 / 120), back to 700 ms for 4 s after a slice that leaves much to send | kept (opt-in mode only) | M4 Pro 5K, last frame → exact: `ide` 944 → 304 ms, `scroll-win` 656 → 256, `video` 2,512 → 1,664–1,728; bytes `ide` +18 %, `photos` +11–25 %, `video` +4–6 % | [entry](#prefer-smooth-motion-settle-a-still-picture-sooner-2026-12-30) |
+| Holding that back on links that show under 40 Mbit/s | rejected | `photos` at 30 Mbit/s still +21 % bytes (+22–26 % without), and `scroll-win` there lost its gain (350 → 700 ms) | [entry](#prefer-smooth-motion-settle-a-still-picture-sooner-2026-12-30) |
 | Keeping persistent `GSC4` `q = 1` (`TX_IDTX`) settle active on proven `< 6 Mbit/s` thin links when estimated full-grid `TX_IDTX` settle exceeds `15 s` (unscaled 5K `14,400` `SB32`s on `2 Mbit/s` `photos`) | rejected (gated via `keepsPersistentGSC4WithinThinLinkSettleBudget`, keeping `≤ 1440p` / `2×`-scaled Retina persistent on `1–2 Mbit/s` while yielding oversized `< 6 Mbit/s` grids to perceptual `VP8L`) | On unscaled 5K `2 Mbit/s` `photos` (`300 f`), raster-order `TX_IDTX` (no LZ77/CrossColor/Huffman) needs `~17 MB` (`> 70 s`, failing `60 s` `--settle-s` with `1,199 / 3,600` tiles still unsettled), whereas yielding quiescence above `15 s` estimated `TX_IDTX` duration settles 100 % byte-exact in **`47.90 s`** using **`9.37 MB`** of GPU JND-prioritized `VP8L` tiles (`−45 %` settle bytes, `32.94 dB` motion PSNR) | [entry](#persistent-gsc4-progressive-q--1-lossless-settle-2-slot-gpurans-overlap-112-bpx-working-set-and-base-apple7-up-through-5k-2026-12-22) |
 | `GSC4` adaptive GPU effort tiers (`GSCAdaptiveEffortPolicy` Tier `0/1/2`, `EFFORT_FAST` / `EFFORT_FASTEST`, `maxPendingFrames` `3 → 2 → 1`), base-`Apple7` (`M1` 7/8-core GPU) `floorTier` seeding (`2` at `≥ 1080p`, `1` below), `< 8 %` `4:4:4` partial-UI preservation with `≥ 8 %` `{Zero, Sub420}` transform clamp, Tier `≥ 1` sub-50% low-FPS motion `minQ`/`dt` guard, P-core work-stealing `StripWorkerPool`, and hitless live `>= 85 ms × 4` `stepDownOverloadedGSC4` (`GSC4 → AV1/HEVC` or 2-region tandem) (`perf/gsc4-adaptive-effort`) | kept (`GSCC_VERSION = 1` & `WireVersion.current` unchanged; M4 Pro stays in Tier 0 bit-identical, 5K `photos` 30 f `q=28` digest `0x0ca7ba4007f4825d` = `3,219,133 B`; `0` `_MTL*` symbols in `libglassact_rust.a`; `INV-7` `0` steady-state allocs; `INV-8` byte-exact goldens) | M4 Pro 5K (`5120×2880`): **`gpu-codec-bench --metal` (`30 f`, `q = 28`, 0 CPU diffs)**: `photos` **`17.22 → 12.77 / 12.66 ms/f` (`58.1 → 78.3 / 79.0 fps`**, inter GPU `10.32 → 7.70 / 7.84 ms/f`, key `1,898 → 1,485 / 1,491 KB` `−21.8 %`), `movie --skip 300` **`108.90 → 28.83 ms/f` (`3.78×`**, inter GPU **`104.69 → 23.69 ms/f` = `4.42×`**, `PSNR-Y 46.27 dB / SSIM 0.9792`); **5K `pace` (`60 Hz`, `--pending 3`)**: `photos` default stays **Tier 0** (`46.0 fps`, `12.22 ms` enc), Tier 1/2 **`48.7 / 55.3 fps` (`+20.2 %`**, p95 **`167.5 → 63.7 ms` = `2.63×`**, `86.3 KB/f`); `movie` rate-controlled default **Tier 0** (`33.7 fps`), Tier 2 **`42.3 fps` (`+25.5 %`**, p95 `89.7 → 69.6 ms`); overloaded `movie --skip 300 --gsc-q 28` Tier 0 `18.0 fps` (`154.0 ms` p50, GPU `49.73 ms`) → Tier 1/2 **`34.7 / 32.7 fps` (`1.93×`**, GPU `23.45 / 24.08 ms` = **`2.12×`**; `--pending 1` **`36.4 ms` p50 = `4.23×` lower latency**), default adaptive auto-steps `0 → Tier 1` (`31.3 fps`, `74.5 ms` p50); **5K `200 Mbit/s` LAN `photos` `replay --golden`**: default Tier 0 bit-exact (`168 f`, `9.92 MB`, `42.28 dB`, GPU `14.87 ms/f`), Tier 1/2 **`168 f` (`0` drops/skips, `39.36 / 39.68 dB`, Tier 2 `7.30 MB` `−26.4 %`, GPU `10.08 / 8.49 ms/f` = `1.75×`, max wait `239.1 → 89.8 ms` = `2.66×`, exact `2,880 → 2,272 ms`)**; `30 Mbit/s` WAN, `2 Mbit/s` thin-link, & faulted `typing-cc` goldens **100 % byte-exact** | [entry](#gsc4-adaptive-effort-tiers-base-apple7-floor-seeding-8--444-partial-ui-preservation-and-hitless-live-overload-step-down-2026-12-20) |
 | Forcing `EF_HIGH_CHURN_FAST` (`poor_thresh = total_sbs / 5` + `3×` `raw_poor_thresh` + unclamped `q_px^2` `has_coarse` gate) unconditionally whenever `GSC4` `effort >= 1` | rejected (gated `may_run_inter_ibc` off on `effort > 0` directly and capped `q_px^2` at `400`/`625` instead) | On 5K `200 Mbit/s` LAN `photos` (`180 f`, Tier 1), newly revealed sliding photo strips (`700..2,500 < 2,880` poor SBs at `q = 46`, `q_px^2 = 2,509`) failed to trigger `has_coarse`, coding fresh intra texture as huge zero-DC `MB16_INTER` residuals (**`36.00 dB`**, `12.52 MB`, GPU `13.48 ms/f`); keeping `high_churn_fast` for genuine full-screen grain only restored **`39.36–39.68 dB` (`+3.36 to +3.68 dB`)**, cut Tier-1 video **`12.52 → 10.15 MB` (`−18.9 %`)**, and sped GPU encode up **`13.48 → 10.08 / 8.49 ms/f`** | [entry](#gsc4-adaptive-effort-tiers-base-apple7-floor-seeding-8--444-partial-ui-preservation-and-hitless-live-overload-step-down-2026-12-20) |
@@ -501,6 +503,61 @@ answered; each result stays in the log.
 Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
+
+### Prefer Smooth Motion: settle a still picture sooner (2026-12-30)
+
+Apple M4 Pro, macOS 27.3, Release `glassact-bench`, 5K 60 Hz, `replay --mode loop`, load 1.9–5.9 at each
+start. With Prefer Smooth Motion only, a still `GSC4` region starts its exact (`q = 1`) slices after 300 ms
+instead of 700, at least 60 ms apart instead of 120. A slice that leaves more than two others to send puts
+the 700 ms back for 4 s, or until a picture is exact. "Off" is the same code at the old timing.
+
+**With codec by content.** Measured on a merge with that change, as both are meant to ship; HEVC negotiated,
+two rounds, off / on alternating, range over the rounds:
+
+| | last frame → exact, off → on | video bytes, off → on | pauses that got exact | SSIM |
+|---|---|---|---|---|
+| `ide` | 944 → **304 ms** | 6.20 → 7.33 MB (+18 %) | 0 → 3 of 7 | 0.9997 → 0.9998 |
+| `scroll-win` | 656 → **256** | 14.5–14.8 → 14.5–14.9 | 1 → 6 of 10 | 0.994 → 0.997 |
+| `photos` | 2,144 → **1,424** | 54.9–55.2 → 61.5, 68.8 (+11–25 %) | 0 of 2 | 0.946 → 0.947–0.949 |
+| `video` | 2,512 → **1,664–1,728** | 59.0–59.3 → 61.6–62.4 (+4–6 %) | 0 of 2 | 0.910 → 0.907–0.910 |
+| `movie` | 2,784 → **2,192** | 78.6 → 78.5–78.6 | none | 0.971 → 0.971–0.972 |
+| `maps` | 1,568 → **1,024** | 54.9–55.6 → 56.8–57.3 (+3 %) | 0 of 1 | 0.993 → 0.994 |
+
+Behind a link with a 500 ms buffer; near is 1–3 ms of latency, far 30–40 ms:
+
+| | last frame → exact, off → on | video bytes, off → on | SSIM |
+|---|---|---|---|
+| `photos`, near, 30 Mbit/s | 3,888 → 3,850–4,064 ms | 43.7 → 55.2 MB (+26 %) | 0.940 → 0.961–0.964 |
+| `photos`, far, 30 | 3,632–4,624 → 3,440–3,550 | 50.8–54.7 → 50.8–51.3 | 0.955–0.975 → 0.959–0.963 |
+| `photos`, near, 60 | 2,160 → 2,192 | 56.2 → 58.7 (+5 %) | 0.949 → 0.955 |
+| `scroll-win`, far, 30 | 700 → **350** | 14.9–15.2 → 17.0–17.3 (+12–16 %) | 0.997 → 0.998 |
+| `scroll-win`, far, 60 | 700 → **320**, 1 → 5 of 10 pauses exact | 17.5 → 16.0–16.2 | 0.997 → 0.999 |
+
+- **Where bytes rise over 10 %, they buy sharper pauses** the old timing never started on, in the mode that
+  trades quality in motion for speed: 3 of the 7 pauses in `ide` now get exact, and a page of `photos`
+  gets a slice before the next replaces it. On `photos` over a near 30 Mbit/s link that is all they buy: the
+  last picture isn't exact any sooner.
+- **The higher `photos` run (68.8 MB)** ran at half speed throughout, 24 ms a `GSC4` frame against 14, so
+  codec by content took the region to HEVC and back. An "off" run did the same (`photos` far 30, the 54.7 MB
+  and 4,624 ms), and exact slices don't count towards that choice. The other run is +11 %.
+- **Holding it back on slow links was rejected.** The early start only when no cap, rate or link estimate
+  read under 40 Mbit/s: `photos` near 30 went to 52.8 MB (+21 %), exact at 3,760 ms; `scroll-win` far 30 lost
+  its gain (700 ms) and still cost 16.2 MB; 60 Mbit/s was unchanged. No limit
+  separates them: near 30 often reads the same 40 Mbit/s as near 60, and the first pauses come before
+  anything is measured.
+- **`GSC4` alone** (no HEVC, three rounds or more, one of them in two sittings): the same on `ide` and
+  `scroll-win`; `photos` +11 %; `movie` 1,904 → 1,248–1,728 ms; `maps` 1,808–2,650 → 1,216–1,632. On links,
+  `photos` near 30 +22 %, and far 60 +2–11 % and no sooner. `video` 2,750–3,232 → 1,728–2,032 ms and
+  80.7–84.2 → 88.7–92.2 MB (+5–14 %), leaving out runs whose motion took more, with as many slices: 113 MB
+  off, 119 and 134 on.
+- **Rejected on the way:** without going back to 700 ms, paging through `photos` threw away a slice a page.
+- Balanced and Prefer Sharpness keep 700 / 120 ms: `ide` and `photos` without `--prefer-smoothness` gave the
+  same bytes and times as a build without this change. All runs: 0 undecodable, final canvas byte-identical.
+- Not measured: other Macs, 120 Hz, a live session.
+
+Reproduce: `replay --trace <t> --mode loop --decoder metal --prefer-smoothness --video gsc4-hybrid-hevc`
+(`--video gsc4` for `GSC4` alone; `--frames 900` for `video`), with `--link-mbit <n> --link-buffer-ms 500
+--latency 1-3` or `30-40` for the links. "Off" is a build without this change.
 
 ### A live HEVC region follows its frame-QP ceiling (2026-12-29)
 
