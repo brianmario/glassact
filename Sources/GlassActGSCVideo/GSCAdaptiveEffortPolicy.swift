@@ -477,3 +477,33 @@ public struct GSCBacklog: Sendable, Equatable {
         if behindMS >= Self.enterMS { isBehind = true } else if behindMS == 0 { isBehind = false }
     }
 }
+
+/// What an inter frame costs lately: the median encode of the last 32, so a page flip's few slow
+/// frames don't count (`VideoRegionEncoder.recentFrameUS`). No allocation once made.
+struct GSCFrameCost {
+    static let window = 32
+    private var ring = [UInt32](repeating: 0, count: window)
+    private var sorted = [UInt32](repeating: 0, count: window)
+    private var count = 0
+
+    /// 0 until the window is full.
+    private(set) var medianUS = 0
+
+    mutating func observe(milliseconds: Double) {
+        let new = UInt32(min(1e9, max(0, milliseconds * 1000)))
+        let old = ring[count % Self.window]
+        ring[count % Self.window] = new
+        // `sorted` starts as all zeros, so the slot this frame takes always holds `old`.
+        var i = sorted.firstIndex(of: old) ?? 0
+        while i + 1 < Self.window, sorted[i + 1] < new { sorted[i] = sorted[i + 1]; i += 1 }
+        while i > 0, sorted[i - 1] > new { sorted[i] = sorted[i - 1]; i -= 1 }
+        sorted[i] = new
+        count += 1
+        if count >= Self.window { medianUS = Int(sorted[Self.window / 2]) }
+    }
+
+    mutating func reset() {
+        for i in 0..<Self.window { (ring[i], sorted[i]) = (0, 0) }
+        (count, medianUS) = (0, 0)
+    }
+}
