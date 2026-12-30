@@ -1482,11 +1482,12 @@ extension HostEngine {
         }
         let tickNowUS = max(lastEncodeNowUS, max(latestEngineNowUS, nowUS))
         let lastChange = regionSlots[0].lastAnyChangeUS > 0 ? regionSlots[0].lastAnyChangeUS : regionFormedAtUS
-        guard Self.elapsedUS(tickNowUS, since: lastChange) >= Self.gscLosslessSettleQuietUS else {
+        let lastSlice = regionSlots[0].lastLosslessSettleSubmitUS
+        guard Self.elapsedUS(tickNowUS, since: lastChange) >= losslessSettleQuietUS(nowUS: tickNowUS) else {
             return false
         }
-        if regionSlots[0].lastLosslessSettleSubmitUS != 0,
-           Self.elapsedUS(tickNowUS, since: regionSlots[0].lastLosslessSettleSubmitUS) < Self.gscLosslessSettleSliceIntervalUS {
+        let intervalUS = policyPreferSmoothness ? Self.smoothSettleSliceIntervalUS : Self.gscLosslessSettleSliceIntervalUS
+        if lastSlice != 0, Self.elapsedUS(tickNowUS, since: lastSlice) < intervalUS {
             return false
         }
         let backlog = transport.videoBacklogBytes
@@ -1503,6 +1504,13 @@ extension HostEngine {
             freshQueueUS: freshQueueSignal ? videoPingQueueUS : nil,
             inFlightBytes: inFlight
         )
+    }
+
+    /// How long the screen has to be still before an exact slice goes (§4.6): less with Prefer Smooth Motion,
+    /// unless a settle lately had much to send.
+    func losslessSettleQuietUS(nowUS: UInt64) -> UInt64 {
+        let long = settleLeftMuchUS != 0 && Self.elapsedUS(nowUS, since: settleLeftMuchUS) < Self.smoothSettleRetryUS
+        return policyPreferSmoothness && !long ? Self.smoothSettleQuietUS : Self.gscLosslessSettleQuietUS
     }
 
     /// Number of non-exact `32×32` superblocks to wake in the next `q = 1` progressive settle
@@ -2303,6 +2311,12 @@ extension HostEngine {
            !regionSlots[s].unsubmittedChanges,
            !regionSlots[s].syncRequestPending {
             noteSlotSettledLosslessly(slotIndex: s)
+            settleLeftMuchUS = 0
+        } else if let encoder = regionSlots[s].encoder,
+                  regionSlots[s].lastLosslessSettleSubmitUS > regionSlots[s].lastAnyChangeUS,
+                  encoder.remainingInexactSuperblocks32
+                    > Self.smoothSettleSoonSlices * progressiveLosslessSettleSliceBudget(slotIndex: s) {
+            settleLeftMuchUS = regionSlots[s].lastLosslessSettleSubmitUS
         }
         let frameSize = Double(data.count)
         if sync {

@@ -672,6 +672,8 @@ public final class HostEngine: @unchecked Sendable {
     public var onVideoRecovery: ((VideoRecovery) -> Void)?
     /// Whether the link has room for AV1, judged once a second.
     var linkRoom = LinkRoomPolicy()
+    /// When a settle slice last left much to send (`smoothSettleRetryUS`); 0 once a picture is exact.
+    var settleLeftMuchUS: UInt64 = 0
     /// Spatial tandem (2-region VT HEVC + Hybrid AV1) for large high-refresh displays (§4.6).
     static let tandemEnvEnabled: Bool = {
         ProcessInfo.processInfo.environment["GLASSACT_NO_TANDEM"] != "1"
@@ -749,6 +751,14 @@ public final class HostEngine: @unchecked Sendable {
     public static let gscLosslessSettleQuietUS: UInt64 = 700_000
     /// Minimum spacing (`120 ms`) between progressive `q = 1` lossless settle slices (§4.6).
     public static let gscLosslessSettleSliceIntervalUS: UInt64 = 120_000
+    /// Prefer Smooth Motion settles sooner (§4.6): the first exact slice after this much stillness, and
+    /// slices this far apart. Motion there is coded for speed, so the picture has further to go.
+    static let smoothSettleQuietUS: UInt64 = 300_000
+    static let smoothSettleSliceIntervalUS: UInt64 = 60_000
+    /// A slice that leaves more than this many still to come puts off the next early one, for this long:
+    /// paging through photos would throw away a slice a page.
+    static let smoothSettleSoonSlices = 2
+    static let smoothSettleRetryUS: UInt64 = 4_000_000
     /// Target wire serialization window (`160 ms` of effective video rate cap) per progressive
     /// `q = 1` lossless settle slice so resumed motion preempts within a single short flight.
     public static let gscLosslessSettleSliceTargetUS: UInt64 = 160_000
