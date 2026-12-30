@@ -537,11 +537,10 @@ Behind a link with a 500 ms buffer; near is 1–3 ms of latency, far 30–40 ms:
   read under 40 Mbit/s: `photos` near 30 went to 52.8 MB (+21 %), exact at 3,760 ms; `scroll-win` far 30 lost
   its gain (700 ms) and still cost 16.2 MB; 60 Mbit/s was unchanged. The first pauses come before anything
   is measured.
-- **`GSC4` alone** (no HEVC, three rounds or more, one of them in two sittings): the same on `ide` and `scroll-win`;
-  `photos` +11 %; `movie` 1,904 → 1,248–1,728 ms; `maps` 1,808–2,650 → 1,216–1,632; `photos` near 30 +22 %, far 60 +2–11 %
-  and no sooner.
-  `video` 2,750–3,232 → 1,728–2,032 ms, with bytes too uneven to compare: 80.7–84.2 MB and once 113 off,
-  88.7–92.2 and twice 119 and 134 on.
+- **`GSC4` alone** (no HEVC, three rounds or more, one of them in two sittings): the same on `ide` and
+  `scroll-win`; `photos` +11 %; `movie` 1,904 → 1,248–1,728 ms; `maps` 1,808–2,650 → 1,216–1,632. On links,
+  `photos` near 30 +22 %, and far 60 +2–11 % and no sooner. `video` 2,750–3,232 → 1,728–2,032 ms, with bytes
+  too uneven to compare: 80.7–84.2 MB and once 113 off, 88.7–92.2 and twice more (119, 134) on.
 - **Rejected on the way:** without going back to 700 ms, paging through `photos` threw away a slice a page.
 - Balanced and Prefer Sharpness keep 700 / 120 ms: `ide` and `photos` without `--prefer-smoothness` gave the
   same bytes and times as a build without this change. All runs: 0 undecodable, final canvas byte-identical.
