@@ -40,6 +40,7 @@ public enum Uninstaller {
                     || name == "traces"
                     || name == "identity.p12"
                     || name == "saved-audio-output.json"
+                    || name == "lock-owed.json"
                     || isStagedKey(name, prefix: "identity")
             },
             removeParentIfEmpty: true,
