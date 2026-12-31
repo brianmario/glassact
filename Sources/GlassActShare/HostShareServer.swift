@@ -123,6 +123,8 @@ public final class HostShareServer: @unchecked Sendable {
         public var unlockSink: (any HostUnlockSink)?
         /// Optional injected virtual audio controller for deterministic tests.
         package var virtualAudioController: VirtualAudioSessionController?
+        /// The Mac's screen lock (tests replace it).
+        package var screenLock: HostScreenLock = .system
 
         public init(
             videoEncoders: HostVideoEncoderSuite = .hevcOnly(),
@@ -224,9 +226,16 @@ public final class HostShareServer: @unchecked Sendable {
     /// Main thread: lock screen when a viewer disconnects (if locked on arrival).
     public var lockOnDisconnect: Bool {
         didSet {
-            if !lockOnDisconnect {
+            if lockOnDisconnect {
+                recordLockDebt()
+            } else {
                 pendingLock?.cancel()
                 pendingLock = nil
+                if viewerSessionLive {
+                    lockDebtStore.clear() // (turned on again before it leaves: owed again)
+                } else {
+                    clearLockDebt()
+                }
             }
         }
     }
@@ -384,7 +393,12 @@ public final class HostShareServer: @unchecked Sendable {
     private var defaultDisplayRetries = 0
     private var endedHere = false
     private var viewerSessionLive = false
+    /// This run of sessions began at a locked screen, so the Host owes a lock at its end.
+    /// It holds across the run's reconnects; `clearLockDebt` ends it.
     private var lockedWhenViewerArrived = false
+    /// Keeps `lockedWhenViewerArrived` when the Host restarts mid-session (§13).
+    private let lockDebtStore: LockDebtStore
+    private var lockDebtSavedAt: Date?
     private var disconnectingTransportID: ObjectIdentifier?
     private var disconnectingMeta: (id: ObjectIdentifier, isSessionAgent: Bool, agentActive: Bool, agentTag: String)?
     private var currentPeerSummary = "viewer"
@@ -464,6 +478,7 @@ public final class HostShareServer: @unchecked Sendable {
             : nil
         self.listenerFactory = listenerFactory
         self.lockOnDisconnect = options.lockOnDisconnect
+        self.lockDebtStore = LockDebtStore(dataDirectory: options.dataDirectory)
         self.rateLimit = options.rateLimit
         self.agentAccess = AgentAccess(store: options.agentPolicyStore)
         self.agentAudit = AgentAudit(directory: options.dataDirectory)
@@ -474,7 +489,7 @@ public final class HostShareServer: @unchecked Sendable {
         )
         self.clipboardBridge = HostClipboardBridge(pasteboard: options.pasteboard ?? SystemHostPasteboard())
         self.screenLock = ScreenLockState(
-            systemLocked: options.capabilities.contains(.screenLockObservation) ? ConsoleSession.screenIsLocked : false
+            systemLocked: options.capabilities.contains(.screenLockObservation) && options.screenLock.reading() == true
         )
     }
 
@@ -510,7 +525,7 @@ public final class HostShareServer: @unchecked Sendable {
 
     private var isScreenLockedNow: Bool {
         guard options.capabilities.contains(.screenLockObservation) else { return false }
-        return lockStateLock.withLock { screenLock.isLocked } || ConsoleSession.screenIsLocked
+        return lockStateLock.withLock { screenLock.isLocked } || options.screenLock.reading() == true
     }
 
     private var isSessionOffScreenNow: Bool {
@@ -522,7 +537,7 @@ public final class HostShareServer: @unchecked Sendable {
         guard options.capabilities.contains(.screenLockObservation) else { return HostNotice.none }
         let (offScreen, trackedLocked) = lockStateLock.withLock { (sessionOffScreen, screenLock.isLocked) }
         return HostNotice.effective(sessionOffScreen: offScreen,
-                                    screenLocked: locked ?? (trackedLocked || ConsoleSession.screenIsLocked))
+                                    screenLocked: locked ?? (trackedLocked || options.screenLock.reading() == true))
     }
 
     private func invalidateTextFocusForScopeChange() {
@@ -586,6 +601,7 @@ public final class HostShareServer: @unchecked Sendable {
             return
         }
         isListening = true
+        resumeLockDebt()
         options.videoEncoders.prepare { [weak self] ready, summary in
             DispatchQueue.main.async {
                 if let summary, summary.hasPrefix("GSC4:") {
@@ -614,6 +630,9 @@ public final class HostShareServer: @unchecked Sendable {
     public func checkCaptureHealth() {
         if options.capabilities.contains(.screenLockObservation) {
             refreshScreenLockState()
+        }
+        if let saved = lockDebtSavedAt, abs(options.screenLock.now().timeIntervalSince(saved)) >= 30 {
+            recordLockDebt()
         }
         if options.startCaptureOnConnect {
             capture.checkHealth()
@@ -669,6 +688,9 @@ public final class HostShareServer: @unchecked Sendable {
 
     /// Main thread. Stops capture, any active session, and the listener.
     public func stop() {
+        recordLockDebt() // an update's relaunch still owes the lock
+        lockDebtSavedAt = nil
+        viewerSessionLive = false
         isRunning = false
         isListening = false
         surroundFallbackToStereoForSession = false
@@ -736,6 +758,13 @@ public final class HostShareServer: @unchecked Sendable {
     public func disconnectViewer(status: String = "viewer disconnected from this Mac") {
         pendingLock?.cancel()
         pendingLock = nil
+        clearLockDebt()
+        endViewerSession(status: status)
+    }
+
+    /// Main thread. Ends the live session as `disconnectViewer` does, but keeps a lock that is
+    /// owed: for a session the Host can't go on with, not one a person at this Mac ended.
+    func endViewerSession(status: String) {
         guard let targetTransport = transport else { return }
         let tid = ObjectIdentifier(targetTransport)
         disconnectingTransportID = tid
@@ -1028,7 +1057,7 @@ public final class HostShareServer: @unchecked Sendable {
 
     private func screenLockNotification(locked: Bool) {
         if locked {
-            let systemLocked = ConsoleSession.screenLockReading ?? false
+            let systemLocked = options.screenLock.reading() ?? false
             unlockRecheckWork?.cancel()
             unlockRecheckWork = nil
             let changed = lockStateLock.withLock {
@@ -1036,7 +1065,7 @@ public final class HostShareServer: @unchecked Sendable {
             }
             if changed { handleScreenLockChanged(locked: true) }
         } else {
-            let systemLocked = ConsoleSession.screenLockReading ?? true
+            let systemLocked = options.screenLock.reading() ?? true
             cancelPendingUnlock(replyState: UnlockState.notLocked)
             let result = lockStateLock.withLock {
                 screenLock.noteUnlockNotification(systemLocked: systemLocked)
@@ -1069,7 +1098,7 @@ public final class HostShareServer: @unchecked Sendable {
 
     private func refreshScreenLockState() {
         guard options.capabilities.contains(.screenLockObservation),
-              let systemLocked = ConsoleSession.screenLockReading else { return }
+              let systemLocked = options.screenLock.reading() else { return }
         let nowUS = MonotonicClock.nowUS
         let (changed, nowLocked) = lockStateLock.withLock { () -> (Bool, Bool) in
             let changed = screenLock.sync(systemLocked: systemLocked, nowUS: nowUS)
@@ -1089,6 +1118,12 @@ public final class HostShareServer: @unchecked Sendable {
         let notice = effectiveHostNotice(locked: locked)
         encodeQueue.async { [weak self] in self?.engine?.setHostNotice(notice) }
         if locked {
+            if !viewerSessionLive, lockedWhenViewerArrived {
+                // Locked during the grace, by the Host or by someone else: nothing more to do.
+                pendingLock?.cancel()
+                pendingLock = nil
+                clearLockDebt()
+            }
             if options.capabilities.contains(.singleWindow) { windowController.handleScreenLocked() }
         } else {
             cancelPendingUnlock(replyState: UnlockState.notLocked)
@@ -1179,7 +1214,7 @@ public final class HostShareServer: @unchecked Sendable {
                 phase = .needsScreenRecording
             }
             emitStatus("capture failed: \(reason)")
-            if transport != nil { disconnectViewer(status: "capture failed — ending the session") }
+            if transport != nil { endViewerSession(status: "capture failed — ending the session") }
         case .stoppedFromMenuBar:
             captureScope.setCaptureActive(false)
             disconnectViewer(status: "sharing stopped from the menu bar — viewer disconnected")
@@ -1289,21 +1324,34 @@ public final class HostShareServer: @unchecked Sendable {
     }
 
     private func scheduleLockAfterDisconnect(clean: Bool) {
-        guard options.capabilities.contains(.lockOnDisconnect), lockOnDisconnect else { return }
+        guard options.capabilities.contains(.lockOnDisconnect), lockOnDisconnect else {
+            clearLockDebt()
+            return
+        }
         guard lockedWhenViewerArrived else {
             emitStatus("viewer gone — leaving the screen unlocked, as it was when the viewer connected")
             return
         }
-        pendingLock?.cancel()
+        guard options.screenLock.reading() != true else {
+            // Whoever unlocks it from here on is at the Mac: don't lock it under them.
+            clearLockDebt()
+            return
+        }
         let delay = clean ? 1 : options.lockGraceSeconds
         emitStatus(clean ? "viewer left — locking the screen"
                          : "viewer gone — locking the screen in \(delay)s unless it reconnects")
+        armLock(after: delay)
+    }
+
+    private func armLock(after delay: Int) {
+        pendingLock?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isListening, self.lockOnDisconnect, !self.viewerSessionLive else { return }
             self.pendingLock = nil
             MainActor.assumeIsolated {
-                ConsoleSession.lockScreen(onStatus: { [weak self] msg in self?.emitStatus(msg) }) { [weak self] locked in
+                self.options.screenLock.lock({ [weak self] msg in self?.emitStatus(msg) }) { [weak self] locked in
                     guard let self else { return }
+                    if !self.viewerSessionLive { self.clearLockDebt() }
                     if locked {
                         self.emitStatus("screen locked (viewer disconnected)")
                     } else {
@@ -1315,6 +1363,43 @@ public final class HostShareServer: @unchecked Sendable {
         }
         pendingLock = work
         DispatchQueue.main.asyncAfter(deadline: .now() + Double(delay), execute: work)
+    }
+
+    /// Main thread. Writes down that this Mac is to be locked when the viewer leaves,
+    /// and that the Host was running just now. Does nothing when no lock is owed.
+    private func recordLockDebt() {
+        guard options.capabilities.contains(.lockOnDisconnect), lockOnDisconnect, isListening,
+              lockedWhenViewerArrived,
+              let session = options.screenLock.loginSession() else { return }
+        let now = options.screenLock.now()
+        lockDebtSavedAt = now
+        if !lockDebtStore.save(LockDebt(loginSession: session, lastSeen: now)) {
+            emitStatus("couldn't note that the screen is to be locked — a Host restart now would leave it unlocked")
+        }
+    }
+
+    /// Main thread. No lock is owed any more.
+    private func clearLockDebt() {
+        lockedWhenViewerArrived = false
+        lockDebtSavedAt = nil
+        lockDebtStore.clear()
+    }
+
+    /// Main thread, as the Host starts listening. If it stopped while a viewer was using a
+    /// Mac that had been locked, that viewer usually reconnects: treat it as a dropped
+    /// connection, so the reconnect keeps the first answer and no reconnect locks.
+    private func resumeLockDebt() {
+        guard options.capabilities.contains(.lockOnDisconnect), let debt = lockDebtStore.load() else { return }
+        guard lockOnDisconnect, options.screenLock.reading() != true,
+              debt.isOwed(loginSession: options.screenLock.loginSession(), now: options.screenLock.now()) else {
+            clearLockDebt()
+            return
+        }
+        lockedWhenViewerArrived = true
+        emitStatus("the Host restarted during a session that began at a locked screen — locking it in "
+                   + "\(options.lockGraceSeconds)s unless the viewer reconnects")
+        armLock(after: options.lockGraceSeconds)
+        recordLockDebt()
     }
 
     // MARK: - Frame pipeline & cursor (`encodeQueue`)
@@ -1757,7 +1842,7 @@ public final class HostShareServer: @unchecked Sendable {
                     self.inputInjector.placePointer(at: point)
                 },
                 disconnectViewer: { [weak self] status in
-                    self?.disconnectViewer(status: status)
+                    self?.endViewerSession(status: status)
                 },
                 onStatus: { [weak self] msg in self?.emitStatus(msg) },
                 activeCaptureColorMode: { [weak self] in self?.captureColorMode ?? .sRGB8 },
@@ -2469,9 +2554,10 @@ public final class HostShareServer: @unchecked Sendable {
                     peerSummary: peer.map { "viewer key \(QUICIdentity.abbreviatedKeyString($0.fingerprint))" } ?? "viewer"
                 )
             }
-            if pendingLock == nil {
-                lockedWhenViewerArrived = isScreenLockedNow
-            }
+            // A viewer that reconnects finds the screen it unlocked itself, so a lock already
+            // owed stays owed. An agent can't unlock and never owes one, but it doesn't
+            // cancel a person's either.
+            if !admission.isAgent, isScreenLockedNow { lockedWhenViewerArrived = true }
             if options.capabilities.contains(.resize) || options.capabilities.contains(.displayChoice) {
                 displayController.cancelPendingRestore()
             }
@@ -2485,6 +2571,7 @@ public final class HostShareServer: @unchecked Sendable {
             let effectivePeer = peer ?? QUICTransport.PeerCertificate(fingerprint: "anonymous", commonName: "viewer")
             agentAccess.beginSession(transportID: activeTID, peer: effectivePeer,
                                      viewOnly: admission.viewOnly, isAgent: admission.isAgent)
+            recordLockDebt()
             var awaitingRebuiltCapture = false
             if options.capabilities.contains(.singleWindow),
                windowController.singleWindowID == 0,
@@ -2587,7 +2674,7 @@ public final class HostShareServer: @unchecked Sendable {
                     if !onPurpose || self.captureWanted {
                         self.resetWarmCaptureColorToSRGBIfNeeded()
                     }
-                    if self.isListening && hadSession && !agentLeft && !here {
+                    if self.isListening && hadSession && ((!here && !agentLeft) || self.lockedWhenViewerArrived) {
                         self.scheduleLockAfterDisconnect(clean: onPurpose)
                     }
                     if self.isRunning { self.scheduleCaptureStop(clean: onPurpose) }
