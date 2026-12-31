@@ -1709,8 +1709,7 @@ inline bool tg_quantize_fast_probe_mt(
     thread float& out_bits,
     thread float& out_sse,
     uint tid,
-    bool lf_only = false,
-    bool fast_quant = false
+    bool lf_only = false
 ) {
     constexpr uint CNT = N * N;
     constexpr uint LOG2_N = (N == 4u) ? 2u : ((N == 8u) ? 3u : ((N == 16u) ? 4u : 5u));
@@ -1839,8 +1838,7 @@ inline bool tg_quantize_fast_probe_t(
     thread float& out_bits,
     thread float& out_sse,
     uint tid,
-    bool lf_only = false,
-    bool fast_quant = false
+    bool lf_only = false
 ) {
     return tg_quantize_fast_probe_mt<N, 32u>(
         residual, tx, qstep, is_chroma, lambda_eff, lut, raw_or_dq, tmp, nullptr, out_bits, out_sse, tid, lf_only
@@ -1917,8 +1915,7 @@ inline bool tg_quantize_rdoq_cg_mt(
     thread float& out_bits,
     thread float& out_sse,
     uint tid,
-    bool lf_only = false,
-    bool fast_quant = false
+    bool lf_only = false
 ) {
     constexpr uint CNT = N * N;
     constexpr uint M = N >> 2;
@@ -1975,9 +1972,9 @@ inline bool tg_quantize_rdoq_cg_mt(
         lane_zd += (vf * vf) * inv_scale2;
         int a = abs(v);
         short q = 0;
-        int zbin = fast_quant ? ((step * 11 + 8) >> 4) : (step >> 1);
+        int zbin = step >> 1;
         if (!drop_ac && a >= zbin) {
-            int rnd = fast_quant ? ((step * 5 + 8) >> 4) : ((step * 15 + 16) >> 5);
+            int rnd = (step * 15 + 16) >> 5;
             int qm = min(fast_div_pos_exact(a + rnd, step, recip), 4095);
             q = (v < 0) ? short(-qm) : short(qm);
             if (q != 0) local_nz = 1u;
@@ -2012,28 +2009,26 @@ inline bool tg_quantize_rdoq_cg_mt(
                 uint pos = uint(SCAN4[tid]);
                 short q = q2d[pos];
                 if (q != 0) {
-                    if (!fast_quant) {
-                        uint gx = pos & 3u;
-                        uint gy = pos >> 2;
-                        uint nb = tg_nb_mag_rev(tg_mag, 4u, gx, gy);
-                        float step = float(is_dct ? qsteps[freq_idx_t<4u>(gx, gy)] : const_step);
-                        float v = float(raw_or_dq[pos]);
-                        uint abs_q = uint(abs(int(q)));
-                        short q_lo = (q > 0) ? short(q - 1) : short(q + 1);
-                        uint abs_lo = abs_q - 1u;
-                        float e_hi = v - float(q) * step;
-                        float e_lo = v - float(q_lo) * step;
-                        float d_hi = (e_hi * e_hi) * inv_scale2;
-                        float d_lo = (e_lo * e_lo) * inv_scale2;
-                        bool is_imp = (tid == init_last_sk);
-                        float b_hi = cost_coeff_cg_val(lut, is_chroma, 4u, gx, gy, abs_q, nb, is_imp);
-                        float b_lo = (is_imp && abs_lo == 0u)
-                            ? cost_coeff_cg_val(lut, is_chroma, 4u, gx, gy, 0u, nb, false)
-                            : cost_coeff_cg_val(lut, is_chroma, 4u, gx, gy, abs_lo, nb, is_imp && abs_lo > 0u);
-                        if (d_lo + lambda_eff * b_lo < d_hi + lambda_eff * b_hi) {
-                            q = q_lo;
-                            q2d[pos] = q;
-                        }
+                    uint gx = pos & 3u;
+                    uint gy = pos >> 2;
+                    uint nb = tg_nb_mag_rev(tg_mag, 4u, gx, gy);
+                    float step = float(is_dct ? qsteps[freq_idx_t<4u>(gx, gy)] : const_step);
+                    float v = float(raw_or_dq[pos]);
+                    uint abs_q = uint(abs(int(q)));
+                    short q_lo = (q > 0) ? short(q - 1) : short(q + 1);
+                    uint abs_lo = abs_q - 1u;
+                    float e_hi = v - float(q) * step;
+                    float e_lo = v - float(q_lo) * step;
+                    float d_hi = (e_hi * e_hi) * inv_scale2;
+                    float d_lo = (e_lo * e_lo) * inv_scale2;
+                    bool is_imp = (tid == init_last_sk);
+                    float b_hi = cost_coeff_cg_val(lut, is_chroma, 4u, gx, gy, abs_q, nb, is_imp);
+                    float b_lo = (is_imp && abs_lo == 0u)
+                        ? cost_coeff_cg_val(lut, is_chroma, 4u, gx, gy, 0u, nb, false)
+                        : cost_coeff_cg_val(lut, is_chroma, 4u, gx, gy, abs_lo, nb, is_imp && abs_lo > 0u);
+                    if (d_lo + lambda_eff * b_lo < d_hi + lambda_eff * b_hi) {
+                        q = q_lo;
+                        q2d[pos] = q;
                     }
                     if (q != 0) local_sk = int(tid);
                 }
@@ -2050,7 +2045,7 @@ inline bool tg_quantize_rdoq_cg_mt(
                 float my_rd = 1e30f;
                 float my_d = 0.0f;
                 float my_b = 0.0f;
-                if (tid <= uint(cg_last_sk) && (!fast_quant || tid == uint(cg_last_sk))) {
+                if (tid <= uint(cg_last_sk)) {
                     uint cand_eob = tid;
                     uint pos_e = uint(SCAN4[cand_eob]);
                     if (q2d[pos_e] != 0) {
@@ -2153,24 +2148,22 @@ inline bool tg_quantize_rdoq_cg_mt(
         if (q != 0) {
             uint gx = pos & N_MASK;
             uint gy = pos >> LOG2_N;
-            if (!fast_quant) {
-                uint nb = tg_nb_mag_rev(tg_mag, N, gx, gy);
-                float step = float(is_dct ? qsteps[freq_idx_t<N>(gx, gy)] : const_step);
-                float v = float(raw_or_dq[pos]);
-                uint abs_q = uint(abs(int(q)));
-                short q_lo = (q > 0) ? short(q - 1) : short(q + 1);
-                uint abs_lo = abs_q - 1u;
-                float e_hi = v - float(q) * step;
-                float e_lo = v - float(q_lo) * step;
-                float d_hi = (e_hi * e_hi) * inv_scale2;
-                float d_lo = (e_lo * e_lo) * inv_scale2;
-                float b_hi = cost_coeff_cg_val(lut, is_chroma, N, gx, gy, abs_q, nb, false);
-                float b_lo = cost_coeff_cg_val(lut, is_chroma, N, gx, gy, abs_lo, nb, false);
-                if (d_lo + lambda_eff * b_lo < d_hi + lambda_eff * b_hi) {
-                    q = q_lo;
-                    q2d[pos] = q;
-                    trim_mask |= (1u << iter_k);
-                }
+            uint nb = tg_nb_mag_rev(tg_mag, N, gx, gy);
+            float step = float(is_dct ? qsteps[freq_idx_t<N>(gx, gy)] : const_step);
+            float v = float(raw_or_dq[pos]);
+            uint abs_q = uint(abs(int(q)));
+            short q_lo = (q > 0) ? short(q - 1) : short(q + 1);
+            uint abs_lo = abs_q - 1u;
+            float e_hi = v - float(q) * step;
+            float e_lo = v - float(q_lo) * step;
+            float d_hi = (e_hi * e_hi) * inv_scale2;
+            float d_lo = (e_lo * e_lo) * inv_scale2;
+            float b_hi = cost_coeff_cg_val(lut, is_chroma, N, gx, gy, abs_q, nb, false);
+            float b_lo = cost_coeff_cg_val(lut, is_chroma, N, gx, gy, abs_lo, nb, false);
+            if (d_lo + lambda_eff * b_lo < d_hi + lambda_eff * b_hi) {
+                q = q_lo;
+                q2d[pos] = q;
+                trim_mask |= (1u << iter_k);
             }
             if (q != 0) {
                 uint cg_pos = ((gy >> 2) * M) + (gx >> 2);
@@ -2332,7 +2325,7 @@ inline bool tg_quantize_rdoq_cg_mt(
             float my_rd = 1e30f;
             float my_d = 0.0f;
             float my_b = 0.0f;
-            if (cg_last_sk >= 0 && (!fast_quant ? (tid <= uint(cg_last_sk) && q_l != 0) : (tid == uint(cg_last_sk)))) {
+            if (cg_last_sk >= 0 && tid <= uint(cg_last_sk) && q_l != 0) {
                 uint cand_eob = tid;
                 float b_acc = sym_cost(lut, CTX_SUB_EOB, cand_eob);
                 if (cand_eob == uint(cg_last_sk)) {
@@ -2493,8 +2486,7 @@ inline bool tg_quantize_rdoq_cg_t(
     thread float& out_bits,
     thread float& out_sse,
     uint tid,
-    bool lf_only = false,
-    bool fast_quant = false
+    bool lf_only = false
 ) {
     return tg_quantize_rdoq_cg_mt<N, NEED_RECON, 32u>(
         residual, tx, qstep, is_chroma, lambda_eff, lut,
@@ -4358,7 +4350,6 @@ inline ResidResult tg_encode_resid_8_rt_mt(
     bool en_tx_skip = (u.enable_flags & EF_TX_SKIP) != 0u;
     bool en_adapt_c = (u.enable_flags & EF_ADAPTIVE_CHROMA) != 0u;
     bool effort_fast = (u.enable_flags & EF_EFFORT_FAST) != 0u;
-    bool effort_fastest = (u.enable_flags & EF_EFFORT_FASTEST) != 0u;
 
     // 1. Luma residual (Parseval R-D selection — zero IDCT on losing transforms!)
     for (uint i = tid; i < 64u; i += TG) {
@@ -4387,7 +4378,7 @@ inline ResidResult tg_encode_resid_8_rt_mt(
             float c_bits = 0.0f, c_sse = 0.0f;
             bool has_nz = tg_quantize_rdoq_cg_mt<8u, false, TG>(
                 tg_res, tx, u.qstep, false, u.lambda, lut,
-                tg_q, tg_raw, tg_tmp, tg_rec, tg_mag, tg_red, c_bits, c_sse, tid, false, effort_fastest
+                tg_q, tg_raw, tg_tmp, tg_rec, tg_mag, tg_red, c_bits, c_sse, tid, false
             );
             float bits = split0_bits + sym_cost(lut, tx_ctx, tx) + c_bits;
             float cost = c_sse + u.lambda * bits;
@@ -4401,9 +4392,7 @@ inline ResidResult tg_encode_resid_8_rt_mt(
                     for (uint i = tid; i < 64u; i += TG) tg_best_qy[i] = tg_q[i];
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                if (effort_fastest) {
-                    if (nz_dct && en_tx_skip && best_y_bits > 20.0f) best_p_tx = TX_IDTX;
-                } else if (nz_dct && best_y_bits > 8.0f) {
+                if (nz_dct && best_y_bits > 8.0f) {
                     had_alt_scan = true;
                     int idtx_thr = max(((max(u.qstep >> 2, 1) * 3) + 2) >> 2, 1);
                     uint sad0_l = 0u, sadh_l = 0u, sadv_l = 0u, idtx_nz_l = 0u;
@@ -4662,7 +4651,7 @@ inline ResidResult tg_encode_resid_8_rt_mt(
                     float d_dummy = 0.0f;
                     nz_420[cpl] = tg_quantize_rdoq_cg_mt<4u, true, TG>(
                         tg_small, TX_DCT_DCT, q420, true, c_lam / (wc * 4.0f), lut,
-                        tg_q, tg_raw, tg_tmp, tg_rec, tg_mag, tg_red, b_420[cpl], d_dummy, tid, lf_c, effort_fastest
+                        tg_q, tg_raw, tg_tmp, tg_rec, tg_mag, tg_red, b_420[cpl], d_dummy, tid, lf_c
                     );
                     if (nz_420[cpl]) {
                         tg_upsample_2x_bilinear<TG>(tg_rec, 4u, rp, tg_tmp, tid);
@@ -5110,7 +5099,6 @@ inline ResidResult tg_encode_resid_16_from_res_rdoq_mt(
     bool en_tx_skip = (u.enable_flags & EF_TX_SKIP) != 0u;
     bool en_adapt_c = (u.enable_flags & EF_ADAPTIVE_CHROMA) != 0u;
     bool effort_fast = (u.enable_flags & EF_EFFORT_FAST) != 0u;
-    bool effort_fastest = (u.enable_flags & EF_EFFORT_FASTEST) != 0u;
 
     // 1. Luma (100% Parseval — zero 16x16 IDCT during R-D!)
     uint best_tx = TX_DCT_DCT;
@@ -5125,7 +5113,7 @@ inline ResidResult tg_encode_resid_16_from_res_rdoq_mt(
         float c_bits = 0.0f, c_sse = 0.0f;
         bool has_nz = tg_quantize_rdoq_cg_mt<16u, false, TG>(
             res_y, tx, u.qstep, false, u.lambda, lut,
-            tg_q, tg_raw, tg_raw, nullptr, tg_mag, nullptr, c_bits, c_sse, tid, false, (y_pass == 0u) && effort_fastest
+            tg_q, tg_raw, tg_raw, nullptr, tg_mag, nullptr, c_bits, c_sse, tid, false
         );
         float bits = sym_cost(lut, tx_ctx, tx) + c_bits;
         float cost = c_sse + u.lambda * bits;
@@ -5240,7 +5228,7 @@ inline ResidResult tg_encode_resid_16_from_res_rdoq_mt(
                     float d_c = 0.0f;
                     nz_420[cpl] = tg_quantize_rdoq_cg_mt<8u, false, TG>(
                         tg_small, TX_DCT_DCT, q420, true, c_lam / (wc * 4.0f), lut,
-                        tg_q, tg_raw, tg_raw, nullptr, tg_mag, nullptr, b_420[cpl], d_c, tid, lf_c, effort_fastest
+                        tg_q, tg_raw, tg_raw, nullptr, tg_mag, nullptr, b_420[cpl], d_c, tid, lf_c
                     );
                     if (nz_420[cpl]) {
                         sse_420[cpl] = (var_c * 0.88f + 4.0f * d_c) * wc;
@@ -5770,7 +5758,6 @@ inline ResidResult tg_encode_resid_32_write_pred_rdoq_mt(
     float sse_y_nr = out_q_sse_y[0] + out_q_sse_y[1] + out_q_sse_y[2] + out_q_sse_y[3];
     float ac_sse_y = sse_y_nr - float(sum_d) * float(sum_d) * (1.0f / 1024.0f);
     if (TG == 32u) threadgroup_barrier(mem_flags::mem_threadgroup);
-    bool effort_fastest = (u.enable_flags & EF_EFFORT_FASTEST) != 0u;
     if (allow_homog_fastest && sse_y_nr <= poor_sse_thresh) {
         float min_q_e = min(min(out_q_sse_y[0], out_q_sse_y[1]), min(out_q_sse_y[2], out_q_sse_y[3]));
         float max_q_e = max(max(out_q_sse_y[0], out_q_sse_y[1]), max(out_q_sse_y[2], out_q_sse_y[3]));
@@ -5779,11 +5766,10 @@ inline ResidResult tg_encode_resid_32_write_pred_rdoq_mt(
         }
     }
 
-    float ac_qpx2 = effort_fastest ? min(u.q_px * u.q_px, 196.0f) : (u.q_px * u.q_px);
+    float ac_qpx2 = u.q_px * u.q_px;
     if (check_no_resid
         && (sse_y_nr >= max_resid_sse
-            || (sse_y_nr > poor_sse_thresh && ac_sse_y > 1.8f * ac_qpx2 * 1024.0f + 16000.0f)
-            || (effort_fastest && bimodal_ui && u.qstep <= 240 && sse_y_nr > u.lambda * 22.0f))) {
+            || (sse_y_nr > poor_sse_thresh && ac_sse_y > 1.8f * ac_qpx2 * 1024.0f + 16000.0f))) {
         out_sse_nr = sse_y_nr;
         out_skip_resid = true;
         rr.sse = 1e30f;
@@ -5801,12 +5787,11 @@ inline ResidResult tg_encode_resid_32_write_pred_rdoq_mt(
         ? (sse_y_nr > (bimodal_ui ? 0.85f : 2.2f) * u.q_px * u.q_px * 1024.0f)
         : (!check_no_resid || (sse_y_nr > u.lambda * 2.5f) || (abs(sum_d) > 128));
     bool lf_y32 = compact_sync_intra
-               || (!IS_INTRA && ((u.enable_flags & EF_HIGH_CHURN_FAST) != 0u) && !bimodal_ui && (u.qstep >= 112))
-               || (effort_fastest && !bimodal_ui && (u.qstep >= 112) && (!IS_INTRA || allow_homog_fastest));
+               || (!IS_INTRA && ((u.enable_flags & EF_HIGH_CHURN_FAST) != 0u) && !bimodal_ui && (u.qstep >= 112));
     if (run_y_rdoq) {
         nz_y = tg_quantize_rdoq_cg_mt<32u, false, TG>(
             tg_a, TX_DCT_DCT, u.qstep, false, u.lambda, lut,
-            tg_b, tg_raw, tg_raw, tg_a, (threadgroup uchar*)tg_a, red_a, y_cbits, y_sse, tid, lf_y32, effort_fastest
+            tg_b, tg_raw, tg_raw, tg_a, (threadgroup uchar*)tg_a, red_a, y_cbits, y_sse, tid, lf_y32
         );
     }
     float y_bits = sym_cost(lut, tx_ctx, TX_DCT_DCT) + y_cbits;
@@ -5944,7 +5929,7 @@ inline ResidResult tg_encode_resid_32_write_pred_rdoq_mt(
                     float d_c = 0.0f;
                     nz_420[cpl] = tg_quantize_rdoq_cg_mt<16u, false, TG>(
                         sm_p, TX_DCT_DCT, q420, true, c_lam / (wc * 4.0f), lut,
-                        q_p, tg_raw, tg_raw, sm_p, tg_mag16, red_b, b_420[cpl], d_c, tid, lf_c, effort_fastest
+                        q_p, tg_raw, tg_raw, sm_p, tg_mag16, red_b, b_420[cpl], d_c, tid, lf_c
                     );
                     if (nz_420[cpl]) sse_420[cpl] = (var_c * 0.88f + 4.0f * d_c) * wc;
                 }

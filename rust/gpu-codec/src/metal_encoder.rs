@@ -5860,6 +5860,59 @@ mod tests {
 
     /// A refine beside real changes: more of the frame changes than a whole refine rides on, and
     /// slices still work down the screen to every block, keep the changing part, and stop.
+    /// At coarse steps the fastest effort once kept only the lowest frequencies of a block, which erased text
+    /// on a shaded background: it must stay close to the next effort.
+    #[test]
+    fn metal_encoder_fastest_effort_keeps_text_on_shading() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        let (w, h) = (512usize, 384usize);
+        // Soft-edged glyphs on a textured page, `shift` half pixels along.
+        let page = |shift: usize| {
+            let ink = |x2: usize, y: usize| {
+                let (cx, cy) = (x2 / 18, y / 16);
+                let (gx, gy) = (x2 % 18 / 4, y % 16 / 2);
+                let bits = (cx * 0x9E37 + cy * 0x79B9 + 0x5A7) ^ ((cx * cy) << 3);
+                usize::from(gx < 4 && gy < 6 && (bits >> ((gx + gy * 3) % 16)) & 1 == 1)
+            };
+            let mut f = vec![255u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let x2 = 2 * x + shift;
+                    let tone = 215 + (x2 * 5 + y * 7) % 23 + (x2 / 24 + y / 16) % 12;
+                    let v = tone - 45 * (ink(x2, y) + ink(x2 + 1, y));
+                    f[(y * w + x) * 4..][..3].fill(v as u8);
+                }
+            }
+            f
+        };
+        let error = |q: u8, flags: u32| {
+            let cfg = EncoderConfig {
+                q,
+                ..Default::default()
+            };
+            let mut enc = MetalEncoderSession::new_sized(cfg, w, h).unwrap();
+            let mut dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+            enc.set_rate_flags(flags);
+            let mut sse = 0u64;
+            for n in 0..4 {
+                let f = page(n * 3);
+                let bytes = enc.encode_bgra(&f, w, h, n == 0).unwrap().bytes;
+                let got = dec.decode_frame(&bytes).unwrap().to_bgra();
+                for (a, b) in got.iter().zip(&f) {
+                    sse += u64::from(a.abs_diff(*b)).pow(2);
+                }
+            }
+            sse
+        };
+        for q in [36, 42, 46] {
+            let fast = error(q, RATE_FLAG_EFFORT_FAST);
+            let fastest = error(q, RATE_FLAG_EFFORT_FAST | RATE_FLAG_EFFORT_FASTEST);
+            assert!(fastest * 2 < fast * 3, "q {q}: {fastest} against {fast}");
+        }
+    }
+
     #[test]
     fn metal_encoder_refine_slices_beside_changes_bit_exact() {
         if !MetalContext::has_capable_gpu() {

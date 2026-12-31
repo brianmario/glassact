@@ -504,6 +504,31 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### `GSC4`'s fastest effort keeps text at coarse steps (2026-12-31)
+
+Effort 2, for GPUs that fall behind, quantized with a wider dead zone than the other tiers and, from
+q 42, kept only the lowest frequencies of a 32×32 block. Text on a shaded background went with the rest:
+in the new test (soft glyphs on a textured page, `metal_encoder_fastest_effort_keeps_text_on_shading`)
+the first inter frame at q 42 had a mean squared error of 1,253, against 133 at effort 1. It now
+quantizes like effort 1 (139).
+
+Apple M4 Pro, effort 2, windows full of text sliding off a 2880×1600 desktop by half pixels (a local
+clip, not in the repo). "Old content" is the share of new text blocks whose error follows an earlier frame.
+
+| q | old content on new text | MSE of text blocks | SSIMULACRA2 |
+|---|---|---|---|
+| 36 | 6.6 → 2.0 % | 35.8 → 29.6 | 59.3 → 59.2 |
+| 42 | 16.8 → 6.7 % | 89.0 → 74.7 | 35.5 → 39.5 |
+| 46 | 24.3 → 11.8 % | 155.9 → 133.2 | 18.9 → 22.0 |
+
+Encode time is unchanged (`replay --gsc-effort 2`, 150 frames from frame 150, two alternated runs, load
+4–5, median ms): movie at q 42 24.8 → 24.9, scroll-win at q 36 7.6 → 7.7. The movie is 2.8 % smaller and
+0.33 dB lower. Efforts 0 and 1 are unchanged. **Not measured:** a base M1, which uses this effort most.
+
+**Open:** at effort 2 an inter frame sometimes comes out about six times larger than in an identical run
+(24 → 150 KB), before and after this change. Neither its global-motion limits nor adding the quarter-pixel
+motion vote explains it.
+
 ### `GSC4` cleans up after motion while something else keeps moving (2026-12-31)
 
 After coarse wide motion one refine pass repairs the still part of the screen. It rides only on

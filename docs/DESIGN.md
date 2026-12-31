@@ -1308,8 +1308,8 @@ first negotiated codec whose encoder starts; START carries its id.
       in `tg_mb16_split8_ui_proxy_32` and `!dense_ui && quad_homog` on
       `hc_inter_accept` / `fast_intra_accept` without `non_bimodal_coarse` so
       equal-`qstep` Tier-1 window drags and disocclusions match Tier-0 R-D quality
-      without cliffs, while Tier 2 additionally switches to integer-pel MV search,
-      1-candidate fast RDOQ, and `DeblockOnly` postfiltering without deringing).
+      without cliffs, while Tier 2 additionally switches to integer-pel MV search
+      and `DeblockOnly` postfiltering without deringing, with Tier 1's quantization).
       Small partial UI updates (`< 8 %` changed 64×64 superblocks) and post-motion
       `isRefinePass` wakeups (across Tiers `0...2`, armed via
       `GGSC_RATE_FLAG_CLAMP_CHROMA_420` after `4:2:0`-clamped `q < 36` keyframes
