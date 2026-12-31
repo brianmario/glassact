@@ -3741,6 +3741,18 @@ automatic checks.
     left unlocked stays unlocked. It locks 1 s after a leave on purpose, once the
     restore has settled (macOS refuses mode changes at the lock screen), or
     30 s after a dropped connection.
+  - **A Host that restarts mid-session still owes that lock.** While a lock is
+    owed, `lock-owed.json` (`LockDebtStore`) says so: written when the viewer
+    arrives, refreshed every 30 s and on quit, so an update, a quit or a
+    crash keeps it. The new Host takes the restart for a dropped connection:
+    a viewer that reconnects within 30 s keeps the first answer, and otherwise
+    it locks. The record counts for 5 min after the Host last ran, in the same
+    login session of the same boot. It goes once the screen locks with
+    no viewer connected (by the Host or by anyone), when the setting is
+    turned off, or when the session is ended from the Host. An agent's
+    session never owes a lock, but if one connects while a person's is owed,
+    the screen locks when the agent leaves. A Host that quits and isn't opened again leaves the
+    screen as it is.
   - It locks with login.framework's private `SACLockScreenImmediate`, what
     the Apple menu's Lock Screen calls, so no shortcut setting or keyboard
     layout changes it. ⌃⌘Q posted as keystrokes is the fallback, where the
