@@ -1257,7 +1257,15 @@ first negotiated codec whose encoder starts; START carries its id.
   `maxQOverride ≤ 35` (`postMotionRefine444MaxQ`, below `q = 36`'s `CLAMP_CHROMA_420`
   cutover) on `≥ 6 Mbit/s` links so `k_enc_wake_refine_sbs` re-encodes high-error
   reference superblocks in full `4:4:4` even after `q = 41..48` 5K motion without
-  sending a keyframe), runs bit-exact in-loop deblock/dering postfiltering on GPU
+  sending a keyframe. A whole pass held coarser than that by a slower link is made up
+  for once: again whole once the link proves `≥ 6 Mbit/s`, else in slices. That pass
+  rides only on frames changing at most 1/24 of the screen, so while more keeps moving
+  (up to 1/4, on `≥ 6 Mbit/s` links and Tiers `0–1`) `GSCBusyRefine` sweeps the still
+  part instead: `150 ms` after `q ≥ 30` wide motion, slices of up to 256 (Tier 1: 96)
+  `32×32` blocks, fewer below `30 Mbit/s`, at least `50 ms` apart and only once rate
+  control has paid for the last, so the moving part keeps its quantizer. One pass down
+  the screen, `ggsc_metal_encoder_set_refine_wake_budget`, whose cursor the encoder
+  keeps; only the blocks a slice wakes lose their exact-match skips), runs bit-exact in-loop deblock/dering postfiltering on GPU
   (`allow_filter`-gated off sharp UI), wraps its 3-slot page-aligned input ring
   directly as external zero-copy `MTLBuffer`s (`GGSCExternalBuffer`,
   `ggsc_metal_encoder_encode_ext`) with a lazy `4 KiB` internal `bgra_in`

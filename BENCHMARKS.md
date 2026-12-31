@@ -504,6 +504,57 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### `GSC4` cleans up after motion while something else keeps moving (2026-12-31)
+
+After coarse wide motion one refine pass repairs the still part of the screen. It rides only on
+frames that change at most 1/24 of it, and the lossless settle needs a still screen, so while more
+than that kept moving neither ran, and stray window edges stayed for as long as it did. Also, a refine
+chosen while the link estimate was 2.9–6 Mbit/s could itself be coded at q 42, and was the only one.
+Now a sweep repairs the still part in small slices beside the moving one, and a coarse refine is
+made up for once (DESIGN §4.6).
+
+Apple M4 Pro, `replay --mode loop --video gsc4 --link-buffer-ms 100 --latency 2-5`, load 3–5. The clip
+is windows sliding off a 2880×1600 desktop, then 100 of its 1,125 tiles animating for 360 frames (a
+local clip and probe, not in the repo). "Marks" are 32×32 blocks with a squared error above 60.
+
+| clip, 40 Mbit/s unless noted | marks before | after | video bytes |
+|---|---|---|---|
+| 60 Hz, animating | 26, for all 6 s | none 0.9 s after the motion | 3.26 → 3.22 MB |
+| 120 Hz, animating | 224, for all 3 s | none 1.9 s after the motion | 3.15 → 3.10 MB |
+| 120 Hz, still, first refine at q 42 | 192 after 0.2 s, 22 after 3 s | none after 0.7 s | 3.07 → 2.40 MB |
+| 60 Hz, animating, 12 Mbit/s | 297, for all 6 s | 13 after 1.9 s | 2.14 → 3.00 MB |
+
+The animated part keeps its quantizer (q 8 on every frame at 60 Hz, as before). On recorded traces
+(first 400 frames):
+
+| trace | video bytes | PSNR | glass-to-glass p95 |
+|---|---|---|---|
+| window-open-close, 40 Mbit/s | 6.41 → 6.37 MB | 53.2 → 54.4 dB | 57 → 55 ms |
+| window-open-close, 12 Mbit/s | 2.51 → 3.88 MB | 51.4 → 54.0 dB | 140 → 130 ms |
+| window-open-close, 5 Mbit/s | 1.13 → 1.26 MB | 44.8 → 46.4 dB | 126 → 153 ms |
+| scroll-win, 40 Mbit/s | 14.47 → 11.13 MB | 57.6 → 64.9 dB | 62 → 42 ms |
+| movie, app-switch, 40 Mbit/s | unchanged (no slices) | | |
+
+**The rise at 12 Mbit/s is timing, not extra data.** Those runs stop 2 s after the last frame, before
+either build has finished the lossless settle. Run until the canvas is exact (`--settle-s 8`), the same
+trace takes 6.66 → 6.11 MB and gets there 2.1 s sooner (last settle slice at 13.3 → 11.3 s): slices add
+0.35 MB, the refine 0.49, and the motion and settle need 1.41 less.
+
+**Over 10 %:** at 5 Mbit/s the p95 delay rises 21 %, in the first moments before the link estimate falls.
+Bytes there, up 12 %, were only measured with the short settle.
+
+**HEVC and AV1** clean up through lossless tiles instead: any tile still for 1 s, once wide changes have
+been quiet for 2 s, whatever else moves. On the 60 Hz animating clip Hybrid AV1 left 91 marked blocks
+2.3 s in and none by 3.9 s; HEVC left none. Run to exact at 12 Mbit/s, the window trace cost them 9.8 MB
+(Hybrid AV1 + HEVC) and 10.7 MB (HEVC) in tiles, video and sync frames, against 6.6 MB for GSC4.
+
+**Not helped:** a screen that goes still right after the motion (Show Desktop with nothing else moving),
+on a warmed-up stream, codes byte for byte as before: its one refine already ran, 0.2 s after.
+
+**Rejected:** a fixed q 24 for slices (the moving part flickers between q 8 and 24); no wait for rate
+control (19 frames of the animation at q 42); full slices on every link (p95 delay 140 → 186 ms at
+12 Mbit/s). **Not measured:** Tier 1's 96 blocks on a slow GPU, an M5 Ultra, a live session.
+
 ### `GSC4` sends smooth blocks that inter can't match straight to intra (2026-12-30)
 
 Wins back part of the time the check in the next entry costs. Above `q` 39, on an inter frame without a coarse layer,

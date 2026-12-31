@@ -14,10 +14,15 @@ typedef struct GGSCMetalEncoder GGSCMetalEncoder;
 typedef struct GGSCDecoder GGSCDecoder;
 typedef struct GGSCExternalBuffer GGSCExternalBuffer;
 
+// A budgeted refine sweep has blocks left to look at.
+#define GGSC_REFINE_SWEEP_OPEN (1u << 0)
+// The armed refine ran in this frame.
+#define GGSC_REFINE_RAN        (1u << 1)
+
 typedef struct GGSCEncodeInfo {
     uint8_t is_key;
     uint8_t q_used;
-    uint16_t _pad;
+    uint16_t refine_state; // GGSC_REFINE_*
     uint32_t sb_changed;
     uint32_t sb_total;
     uint32_t sb_non_exact;
@@ -64,6 +69,7 @@ void ggsc_metal_encoder_free(GGSCMetalEncoder *enc);
 void ggsc_metal_encoder_reset(GGSCMetalEncoder *enc, uint8_t initial_q, int enable_patch_cache);
 void ggsc_metal_encoder_set_q(GGSCMetalEncoder *enc, uint8_t q);
 void ggsc_metal_encoder_set_refine_pass(GGSCMetalEncoder *enc, int enable);
+void ggsc_metal_encoder_set_refine_wake_budget(GGSCMetalEncoder *enc, uint32_t max_wake_sbs, int restart);
 void ggsc_metal_encoder_set_rate_flags(GGSCMetalEncoder *enc, uint32_t flags);
 void ggsc_metal_encoder_set_lossless_wake_budget(GGSCMetalEncoder *enc, uint32_t max_wake_sbs);
 typedef void (*GGSCBytesCallback)(const uint8_t *bytes, size_t len, void *ctx);

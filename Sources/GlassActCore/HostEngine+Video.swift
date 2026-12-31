@@ -734,6 +734,7 @@ extension HostEngine {
         regionSlots[s].lastLargeMotionUS = 0
         regionSlots[s].lastAnyChangeUS = max(nowUS, 1)
         regionSlots[s].lastLosslessSettleSubmitUS = 0
+        regionSlots[s].lastRefineSubmitUS = 0
         regionSlots[s].lastLosslessSettleSB32Budget = 0
         regionSlots[s].estimatedLosslessBytesPerSB32 = 640
         regionSlots[s].overlayExact = false
@@ -1450,9 +1451,15 @@ extension HostEngine {
               let enc = regionSlots[s].encoder,
               enc.needsPostMotionRefine,
               regionSlots[s].lastLargeMotionUS != 0,
-              Self.elapsedUS(nowUS, since: regionSlots[s].lastLargeMotionUS) >= Self.gscSettleRefineUS else {
+              Self.elapsedUS(nowUS, since: regionSlots[s].lastLargeMotionUS) >= Self.gscSettleRefineUS,
+              // (a coarse refine asks for another: leave the link time to take the first)
+              regionSlots[s].lastRefineSubmitUS == 0
+                || Self.elapsedUS(nowUS, since: regionSlots[s].lastRefineSubmitUS) >= Self.gscSettleRefineUS else {
             return false
         }
+        // The exact slices finish the job better once they may start.
+        if regionSlots[s].lastRefineSubmitUS > regionSlots[s].lastLargeMotionUS,
+           progressiveLosslessSettleDue(slotIndex: s, nowUS: nowUS) { return false }
         if !keepsPersistentGSC4AcrossQuiescence {
             let quietLimitUS = effectiveRegionQuietUSLimit(nowUS: nowUS)
             let elapsedQuietUS = Self.elapsedUS(nowUS, since: regionLastChangeUS)
@@ -1991,6 +1998,7 @@ extension HostEngine {
             regionSlots[s].lastLosslessSettleSubmitUS = max(submitNowUS, 1)
             regionSlots[s].lastLosslessSettleSB32Budget = losslessBudget
         } else {
+            if isStaticHeal && !forceSync { regionSlots[s].lastRefineSubmitUS = max(submitNowUS, 1) }
             regionSlots[s].overlayExact = false
         }
         if forceSync { regionSlots[s].pendingSyncs += 1 }
@@ -2547,6 +2555,7 @@ extension HostEngine {
             regionSlots[s].pendingSinceUS = 0
             regionSlots[s].lastSubmitUS = 0
             regionSlots[s].lastLosslessSettleSubmitUS = 0
+            regionSlots[s].lastRefineSubmitUS = 0
             regionSlots[s].lastLosslessSettleSB32Budget = 0
             regionSlots[s].overlayExact = false
             regionSlots[s].unsubmittedChanges = false
