@@ -504,6 +504,37 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### `GSC4` sends smooth blocks that inter can't match straight to intra (2026-12-30)
+
+Wins back part of the time the check in the next entry costs. Above `q` 39, on an inter frame without a coarse layer,
+a smooth 16×16 block with no good motion match now skips the four 8×8 searches, which usually ended up deferring it
+to the same intra pass (`MB16_DEFERRED`, never coded).
+
+`gpu-codec-bench --metal --no-score --frames 24`, 5K, Apple M4 Pro, nine rounds with the order rotated. Median ms an
+inter frame; the difference is the median of the paired differences. The Host app was running, so all three
+columns are slower than in the next entry (load 2.3 to 5.1):
+
+| Trace | `q`, effort | Before the check | With the check | This change | Difference |
+|---|---|---|---|---|---|
+| `glassact-1795125212` (60 fps video) | 42, 0 | 16.46 | 17.04 | **16.68** | −0.42 |
+| | 47, 0 | 14.29 | 14.79 | **14.63** | −0.17 |
+| | 47, 2 | 18.05 | 18.32 | **18.08** | −0.23 |
+| `glassact-1793736335` (movie) | 42, 0 | 31.70 | 31.74 | **29.86** | −2.14 |
+| | 47, 0 | 26.57 | 26.76 | **26.17** | −0.68 |
+
+`glassact-bench pace --codec gsc4 --frames 180 --pending 3`, seven runs each: 34.0 → 34.3 frames a second on the
+video (within the noise) and 34.7 → 36.0 on the movie (load 3.0 to 5.8).
+
+On 14 traces at `q` 42 and 47 (10 frames, effort 0), inter size changes by 0 to −7.7 % and PSNR-Y by at most 0.01 dB. The
+wrong-block counts in the next entry don't change, at efforts 0 to 2. Output at `q` 39 and finer is byte-identical (56 comparisons).
+
+Rejected on the way:
+- Skipping the 16×16 motion search too, for blocks the check refused: no clear gain over the routing alone.
+- Also re-checking every 16×16 match with no residual: up to 20 % smaller with better quality at effort 1, but 1 to 2 ms
+  slower on the 60 fps video there, and effort 2 went from 18 to 37 ms.
+
+Not measured on an M1 or an M5 Ultra.
+
 ### `GSC4` left old window text on the background it uncovered (2026-12-30)
 
 When windows slid away at a coarse step (`q` 40 and up), blocks of their text stayed on the wallpaper, repeated

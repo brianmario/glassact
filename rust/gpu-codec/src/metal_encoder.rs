@@ -6814,4 +6814,162 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn refused_smooth_quadrants_skip_b8_without_stale_decisions_or_ghosts() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        // Partial-edge odd dimensions (`1292 x 740`: not a multiple of 32, 16, or 8).
+        // Frame 1 primes `b8_dec` across the canvas with `MB16_SPLIT8` (`B8_INTER` / `B8_PALETTE` /
+        // `B8_INTRA`) decisions; Frames 2..=4 slide a single text card across a smooth gradient so
+        // `CNT_HAS_COARSE` stays `0`, exercising `MB16_DEFERRED` -> `k_enc_route_deferred` ->
+        // `k_enc_pass3a_mb16` (both 16x16 intra accepts and 8x8 splits over previously-used `b8_dec`
+        // slots), followed by a post-motion refine pass.
+        let (w, h) = (1292usize, 740usize);
+        let background = |x: usize, y: usize| -> (u8, u8, u8) {
+            let b = (52 + x * 64 / w + y * 80 / h) as u8;
+            let g = (60 + x * 72 / w + y * 84 / h) as u8;
+            let r = (68 + x * 56 / w + y * 76 / h) as u8;
+            (b, g, r)
+        };
+        let text = |x: usize, y: usize| -> u8 {
+            let (cx, cy) = (x / 10, y / 20);
+            let hash = (cx * 7919 + cy * 104_729) % 97;
+            let (lx, ly) = (x % 10, y % 20);
+            let ink =
+                (3..16).contains(&ly) && (lx % 4 == (hash % 4)) || (ly == 3 + hash % 12 && lx < 8);
+            if ink && !hash.is_multiple_of(5) {
+                18
+            } else {
+                246
+            }
+        };
+        let prime_frame = |phase: usize| -> Vec<u8> {
+            let mut bgra = vec![255u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let v = text(x + phase * 7, y + phase * 5);
+                    let at = (y * w + x) * 4;
+                    bgra[at] = v;
+                    bgra[at + 1] = v.wrapping_sub(((x ^ y) & 15) as u8);
+                    bgra[at + 2] = v;
+                }
+            }
+            bgra
+        };
+        let card_frame = |cx0: usize, cy0: usize| -> (Vec<u8>, Vec<bool>) {
+            let (cw, ch) = (360usize, 260usize);
+            let (mut bgra, mut open) = (vec![255u8; w * h * 4], vec![false; w * h]);
+            for y in 0..h {
+                for x in 0..w {
+                    let at = (y * w + x) * 4;
+                    if x >= cx0 && x < cx0 + cw && y >= cy0 && y < cy0 + ch {
+                        let v = text(x - cx0, y - cy0);
+                        bgra[at..at + 3].fill(v);
+                    } else {
+                        open[y * w + x] = true;
+                        let (b, g, r) = background(x, y);
+                        bgra[at] = b;
+                        bgra[at + 1] = g;
+                        bgra[at + 2] = r;
+                    }
+                }
+            }
+            (bgra, open)
+        };
+
+        for (effort, high_churn_fast) in [
+            (0u8, false),
+            (0, true),
+            (1, false),
+            (1, true),
+            (2, false),
+            (2, true),
+        ] {
+            for q in [40u8, 46] {
+                let config = EncoderConfig {
+                    q,
+                    effort,
+                    high_churn_fast,
+                    clamp_chroma_420: true,
+                    ..Default::default()
+                };
+                let mut enc = MetalEncoderSession::new_sized(config, w, h).expect("encoder");
+                let mut cpu_dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+                let mut metal_dec = crate::metal_decoder::MetalDecoderSession::new(true)
+                    .expect("MetalDecoderSession");
+
+                // Key frame + full-canvas split-heavy inter frame to populate `b8_dec`.
+                for (i, phase) in [0usize, 1].into_iter().enumerate() {
+                    let f = prime_frame(phase);
+                    let (bytes, _) = enc
+                        .encode_bgra_strided_borrow(&f, w * 4, w, h, i == 0)
+                        .expect("prime encode");
+                    let packet = bytes.to_vec();
+                    let out = cpu_dec.decode_frame(&packet).expect("prime cpu decode");
+                    assert_eq!(enc.recon_ycc(), out);
+                    let (gpu_bgra, _) = metal_dec
+                        .decode_frame_bgra(&packet)
+                        .expect("prime metal decode");
+                    assert_eq!(gpu_bgra, out.to_bgra().as_slice());
+                }
+
+                // Move a single card over smooth background (`!has_coarse`) + post-motion refine.
+                let mut ghosts = 0usize;
+                let steps = [
+                    (120usize, 96usize, false),
+                    (340, 152, false),
+                    (620, 228, false),
+                    (620, 228, true),
+                ];
+                for (step_idx, (cx0, cy0, refine)) in steps.into_iter().enumerate() {
+                    if refine {
+                        enc.set_refine_next_inter(true);
+                    }
+                    let (bgra, open) = card_frame(cx0, cy0);
+                    let (bytes, _) = enc
+                        .encode_bgra_strided_borrow(&bgra, w * 4, w, h, false)
+                        .expect("card encode");
+                    let packet = bytes.to_vec();
+                    let out = cpu_dec.decode_frame(&packet).expect("card cpu decode");
+                    assert_eq!(
+                        enc.recon_ycc(),
+                        out,
+                        "q {q} effort {effort} hc {high_churn_fast} step {step_idx}"
+                    );
+                    let out_bgra = out.to_bgra();
+                    let (gpu_bgra, _) = metal_dec
+                        .decode_frame_bgra(&packet)
+                        .expect("card metal decode");
+                    assert_eq!(gpu_bgra, out_bgra.as_slice());
+
+                    for y0 in (0..h - 16).step_by(16) {
+                        for x0 in (0..w - 16).step_by(16) {
+                            if !(0..16)
+                                .all(|y| open[(y0 + y) * w + x0] && open[(y0 + y) * w + x0 + 15])
+                            {
+                                continue;
+                            }
+                            let green =
+                                |x: usize, y: usize| out_bgra[((y0 + y) * w + x0 + x) * 4 + 1];
+                            let edges = (0..15 * 15)
+                                .map(|i| (i % 15, i / 15))
+                                .filter(|&(x, y)| {
+                                    let v = green(x, y);
+                                    v.abs_diff(green(x + 1, y)) > 48
+                                        || v.abs_diff(green(x, y + 1)) > 48
+                                })
+                                .count();
+                            ghosts += usize::from(edges > 8);
+                        }
+                    }
+                }
+                assert_eq!(
+                    ghosts, 0,
+                    "ghosts on !has_coarse path at q {q}, effort {effort}, hc {high_churn_fast}"
+                );
+            }
+        }
+    }
 }
