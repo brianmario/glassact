@@ -504,6 +504,52 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### `GSC4` repaints the lines a moving window leaves behind (2026-12-31)
+
+At coarse steps a window sliding away left short sharp lines and bits of letters on the wallpaper. They look
+like a fault in a way HEVC's soft smears don't. `GSC4` drew no more of them than HEVC, but it kept them: once the
+window has passed, the background there no longer changes, so every later frame skipped it.
+
+Above `q` 39, a step between pixels that the reconstruction shows and the source doesn't now counts against a
+skip or a motion match, a smooth block refuses a match that carries them, and a smooth block left with them is
+coded once more in the next frame. No wire change; output at `q` 39 and finer is byte-identical.
+
+Share of the smooth 8×8 blocks that a window had covered shortly before and that show at least 4 false steps of 8
+levels or more, while the picture moves. Rate controlled, `replay --mode loop --video gsc4 --capture-hz 60 --latency
+2-5`, three runs each, windows sliding off a 2880×1600 desktop (37 frames, local, not in the repo):
+
+| Link | `GSC4` before | `GSC4` after | kept from the frame before, before → after | motion bytes |
+|---|---|---|---|---|
+| 12 Mbit/s | 0.92–0.98 % | **0.33–0.42 %** | 5,475–5,785 → 1,152–1,759 blocks | 279–282 → 279–281 KB |
+| 20 Mbit/s | 0.63–0.70 % | **0.24–0.26 %** | 3,966–4,234 → 835–1,151 blocks | 340–358 → 340–358 KB |
+| 40 Mbit/s | 0.02 % | 0.02 % | 30–44 → 19–47 blocks | 799–815 → 809–820 KB |
+
+At 12 Mbit/s HEVC shows 0.30 % and AV1 1.49 % (one run each). RGB PSNR over the clip at 12 Mbit/s: 39.71–39.85 →
+39.91–39.95 dB; no difference at 20 and 40.
+
+`gpu-codec-bench --metal --no-score --frames 24 --q 42`, 5K traces and the clip above, Apple M4 Pro, one run each
+(load 2–5; five runs of the versions before this one differed by up to 0.7 ms; two runs for the clip):
+
+| Trace | ms an inter frame | inter bytes |
+|---|---|---|
+| `glassact-1795125212` (60 fps video) | 16.0 → 16.6 | 1,242 → 1,262 KB |
+| `glassact-1793736335` (movie) | 27.8 → 28.8 | 2,306 → 2,297 KB |
+| Desktop clip | 7.5–7.6 → 7.8–7.9 | 157–158 → 158–166 KB |
+| 12 other traces | −0.3 to +0.4 | −0.1 to +1.9 KB |
+
+Rejected on the way:
+- Repainting in every frame until the lines are gone: 28 ms on the video trace, and more lines than once only.
+- The strict match check in detailed blocks too: 34 ms and 41 % more bytes on the video trace.
+- Repainting without counting false edges in the block's own choices: the cheap skip wins again and the line stays.
+- A more sensitive check (steps over 1 level past the source's, refusal at 1024): at 12 Mbit/s 0.33–0.38 →
+  0.26–0.27 % for the same bytes, but the movie takes 28.7 → 30.4 ms, and side by side the two look the same.
+- The checks at finer steps too (from step 32, 48 or 72): no clear change at 12 or 20 Mbit/s.
+
+By eye at 12 Mbit/s, contrast raised three times: the sharp lines are mostly gone. In one of two runs a patch of
+faint slanted strokes was still there until the refine pass, and the wallpaper stays blockier than HEVC's.
+
+Not measured on an M1 or an M5 Ultra, or in a live session.
+
 ### `GSC4`'s fastest effort keeps text at coarse steps (2026-12-31)
 
 Effort 2, for GPUs that fall behind, quantized with a wider dead zone than the other tiers and, from

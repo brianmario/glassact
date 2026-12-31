@@ -67,6 +67,16 @@ constant float W_PATCH_CG = 0.25f;
 
 // `k_enc_sb32_inter` checks shortcut matches for old detail above this step (q 39); finer output is unchanged.
 constant int GHOST_CHECK_QSTEP = 108;
+// A false edge is a step between neighbouring pixels that the reconstruction shows and the source doesn't: old text or
+// a window's outline left on a smooth background. It is far easier to see than its squared error says, so above
+// GHOST_CHECK_QSTEP each one adds to a match's cost, a smooth block refuses a match that carries them, and a smooth
+// block left with them is coded again in the next frame if its content hasn't changed. Once only: another try at
+// the same step rarely helps, and detailed blocks, which hide them, would cost video a lot of time.
+constant float FALSE_EDGE_FLOOR = 2.0f;    // steps this much past twice the source's don't count
+constant float FALSE_EDGE_WEIGHT = 4.0f;   // cost of a squared step, beside the squared error's 1
+constant float FALSE_EDGE_REPAINT = 256.0f; // sum in a 32x32 block that has it coded again
+constant float FALSE_EDGE_REFUSE = 2048.0f; // sum in a 16x16 quadrant that refuses a match
+constant float SMOOTH_DETAIL = 1024.0f;     // a smooth 16x16 quadrant's sum of squared source steps, at most
 
 // Decision kinds
 constant uchar SB32_SKIP_ZERO   = 0u;
@@ -278,10 +288,13 @@ struct GpuSb32Dec {
 };
 
 constant uchar SB32_FLAG_REFINING = 3u;
+constant uchar SB32_FLAG_REPAINT = 4u; // unchanged, but shows false edges (`k_enc_ingest_bgra_and_diff`)
 
-// Whether a refine pass is re-coding this block. In a refine slice only the blocks it woke are
+// Whether this block is being re-coded with its content unchanged, by a refine pass or to remove false edges. In a
+// refine slice only the blocks it woke are
 // (`SB32_FLAG_REFINING`); the frame's other blocks changed, and keep every match and skip.
 static inline bool sb32_is_refining(GpuSb32Dec d, constant EncodeUniforms& u) {
+    if (d.flags == SB32_FLAG_REPAINT) return true;
     if ((u.enable_flags & EF_REFINE_PASS) == 0u) return false;
     return (u.enable_flags & EF_REFINE_SLICE) == 0u || d.flags == SB32_FLAG_REFINING;
 }
@@ -1446,6 +1459,46 @@ inline float tg_plane_sse3_mt(
     float ty, tco, tcg;
     tg_reduce_sum3_f32<TG>(ey, eco, ecg, ty, tco, tcg, tg_red, tid);
     return ty + tco * W_CO + tcg * W_CG;
+}
+
+// How far a step in the reconstruction exceeds the source's, squared.
+inline float false_edge(float recon_step, float src_step) {
+    float v = max(0.0f, abs(recon_step) - 2.0f * abs(src_step) - FALSE_EDGE_FLOOR);
+    return v * v;
+}
+
+// The false edges `py` shows against the source `sy` in an N x N block.
+template <uint TG, uint N>
+inline float tg_false_edges(const threadgroup short* sy, const threadgroup short* py, threadgroup uint* tg_red, uint tid) {
+    float e = 0.0f;
+    for (uint i = tid; i < N * N; i += TG) {
+        float s0 = float(sy[i]), p0 = float(py[i]);
+        if ((i & (N - 1u)) != N - 1u) e += false_edge(float(py[i + 1u]) - p0, float(sy[i + 1u]) - s0);
+        if (i + N < N * N) e += false_edge(float(py[i + N]) - p0, float(sy[i + N]) - s0);
+    }
+    float a, b, c;
+    tg_reduce_sum3_f32<TG>(e, 0.0f, 0.0f, a, b, c, tg_red, tid);
+    return a;
+}
+
+// The same for a block of the last frame's reconstruction, whose source is `src`.
+template <uint TG, uint N>
+inline float recon_false_edges(
+    device const short* src, device const short* rec, uint stride, uint h, uint x0, uint y0, threadgroup uint* tg_red, uint tid
+) {
+    float e = 0.0f;
+    uint max_c = min(N, stride - x0), max_r = min(N, h - y0);
+    for (uint i = tid; i < N * N; i += TG) {
+        uint r = i / N, c = i & (N - 1u);
+        if (r >= max_r || c >= max_c) continue;
+        uint k = (y0 + r) * stride + x0 + c;
+        float s0 = float(src[k]), p0 = float(rec[k]);
+        if (c + 1u < max_c) e += false_edge(float(rec[k + 1u]) - p0, float(src[k + 1u]) - s0);
+        if (r + 1u < max_r) e += false_edge(float(rec[k + stride]) - p0, float(src[k + stride]) - s0);
+    }
+    float a, b, c;
+    tg_reduce_sum3_f32<TG>(e, 0.0f, 0.0f, a, b, c, tg_red, tid);
+    return a;
 }
 
 template <uint TG>
@@ -6057,6 +6110,10 @@ inline void tg_reconstruct_32_add_from_pool_mt(
 // PASS 0 (CB 1): Ingest BGRA8 / YCoCg-R + SB32 Exact Diff & Solid Prescreen + Global MVs
 // ============================================================================================
 
+static inline float bgr_luma(uint bgr) {
+    return float(rgb_to_ycocg(uchar((bgr >> 16) & 0xFFu), uchar((bgr >> 8) & 0xFFu), uchar(bgr & 0xFFu)).x);
+}
+
 kernel void k_enc_ingest_bgra_and_diff(
     device const uchar4* bgra_in [[buffer(0)]],
     device uint* src_bgr_dpb [[buffer(1)]],
@@ -6160,6 +6217,53 @@ kernel void k_enc_ingest_bgra_and_diff(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if ((tg_flags[0] | tg_flags[1] | tg_flags[2] | tg_flags[3]) == 0u) {
+            // `sb32_dec` still holds the last frame's choice: a block coded then may have been left with false edges.
+            if (u.qstep > GHOST_CHECK_QSTEP && sb32_dec[tgid].kind != SB32_SKIP_ZERO
+                && sb32_dec[tgid].flags != SB32_FLAG_REPAINT) {
+                device const short* rec_y = recon_plane_ro(recon_dpb, u.prev0_recon_idx, 0u, u);
+                float e = 0.0f, g = 0.0f;
+                for (uint i = tid; i < total; i += 128u) {
+                    uint r = i / max_c, c = i % max_c;
+                    uint k = (y0 + r) * u.width + x0 + c;
+                    float s0 = bgr_luma(prev0_bgr[k]), p0 = float(rec_y[k]);
+                    float sx = c + 1u < max_c ? bgr_luma(prev0_bgr[k + 1u]) - s0 : 0.0f;
+                    float sy = r + 1u < max_r ? bgr_luma(prev0_bgr[k + u.width]) - s0 : 0.0f;
+                    g += sx * sx + sy * sy;
+                    if (max(abs(sx), abs(sy)) > 3.0f) continue;
+                    if (c + 1u < max_c) e += false_edge(float(rec_y[k + 1u]) - p0, sx);
+                    if (r + 1u < max_r) e += false_edge(float(rec_y[k + u.width]) - p0, sy);
+                }
+                float s_edges = simd_sum(e), s_detail = simd_sum(g);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (lane == 0u) {
+                    tg_flags[sg] = as_type<uint>(s_edges);
+                    tg_flags[4u + sg] = as_type<uint>(s_detail);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float edges = as_type<float>(tg_flags[0]) + as_type<float>(tg_flags[1])
+                            + as_type<float>(tg_flags[2]) + as_type<float>(tg_flags[3]);
+                float detail = as_type<float>(tg_flags[4]) + as_type<float>(tg_flags[5])
+                             + as_type<float>(tg_flags[6]) + as_type<float>(tg_flags[7]);
+                if (edges > FALSE_EDGE_REPAINT && detail < 16.0f * SMOOTH_DETAIL) {
+                    if (skip_unchanged) {
+                        for (uint i = tid; i < total; i += 128u) {
+                            uint k = (y0 + i / max_c) * u.width + x0 + i % max_c;
+                            dst_bgr[k] = prev0_bgr[k];
+                        }
+                    }
+                    if (tid == 0u) {
+                        GpuSb32Dec d;
+                        d.kind = SB32_UNDECIDED; d.param = 0u; d.has_resid = 0u; d.tx_y = 0u;
+                        d.chroma_mode = 0u; d.flags = SB32_FLAG_REPAINT; d.mv_dx_q = 0; d.mv_dy_q = 0;
+                        d.solid_y = 0; d.solid_co = 0; d.solid_cg = 0; d.solid_sse = 0.0f;
+                        d.off_y = -1; d.off_co = -1; d.off_cg = -1;
+                        sb32_dec[tgid] = d;
+                        uint pos = atomic_fetch_add_explicit(&counters[CNT_SB_CHANGED], 1u, memory_order_relaxed);
+                        wl_out[pos] = tgid;
+                    }
+                    return;
+                }
+            }
             if (tid == 0u) {
                 GpuSb32Dec d;
                 d.kind = SB32_SKIP_ZERO; d.param = 0u; d.has_resid = 0u; d.tx_y = 0u;
@@ -7500,6 +7604,7 @@ kernel void k_enc_sb32_inter(
     uint sbx = sb_idx % u.sb_cols;
     uint x0 = sbx * 32u;
     uint y0 = sby * 32u;
+    bool repaint = sb32_dec[sb_idx].flags == SB32_FLAG_REPAINT;
     bool has_globals = (u.num_gmvs > 0u);
 
     // Compact exact 8,192 B TG memory (single-SIMD TG=32 -> 0 cross-SIMD barriers!)
@@ -7629,6 +7734,10 @@ kernel void k_enc_sb32_inter(
                             ok_gmv = false;
                         }
                     }
+                    if (ok_gmv && u.qstep > GHOST_CHECK_QSTEP
+                        && tg_false_edges<32u, 32u>(tg_a, tg_b, nullptr, tid) > FALSE_EDGE_REPAINT) {
+                        ok_gmv = false;
+                    }
                     if (ok_gmv) sse_acc = sse_y;
                     if (ok_gmv && best_gi < 0) {
                         tg_write_block_plane<32u>(recon_plane_mut(recon_dpb, u.cur_recon_idx, 0u, u), u.width, u.height, x0, y0, 32u, tg_b, tid);
@@ -7746,42 +7855,54 @@ kernel void k_enc_sb32_inter(
                             && (best_cost32 < 1.25f * u.q_px * u.q_px * 1024.0f));
     // The two limits above grow with q_px^2, so at coarse steps (q >= 40) they pass a match that carries old text
     // onto a smooth background, and neighbours then copy it. Refuse a match with a 16x16 quadrant that has far more
-    // detail than the source; a whole-block sum hides a small piece of text.
+    // detail than the source; a whole-block sum hides a small piece of text. Refuse any match, whatever its cost,
+    // that shows false edges in a smooth quadrant.
     bool ghost = false;
     float match_sse = best_has_resid ? best_rr.sse : sse_nr;
-    if (u.qstep > GHOST_CHECK_QSTEP && (uniform_pan || hc_inter_accept) && match_sse > 28.0f * 1024.0f) {
+    if (u.qstep > GHOST_CHECK_QSTEP && best_cost32 < 1e29f && match_sse > 2.0f * 1024.0f) {
         threadgroup_barrier(mem_flags::mem_device); // other threads wrote the prediction read here
         device const short* src_y = ycc_plane_ro(cur_ycc, 0u, u);
         device const short* pred_y = recon_plane_ro(recon_dpb, u.cur_recon_idx, 0u, u);
         // Each thread takes one column: .x is its top 16 rows, .y the bottom 16.
-        float2 extra = float2(0.0f);
+        float2 extra = float2(0.0f), lines = float2(0.0f), detail = float2(0.0f);
         #pragma clang loop unroll(disable)
         for (uint r = 0u; r < 32u; ++r) {
             uint idx = (y0 + r) * u.width + x0 + tid;
             float s0 = float(src_y[idx]), p0 = float(pred_y[idx]);
-            float d = 0.0f;
+            float d = 0.0f, f = 0.0f, g = 0.0f;
             if (tid < 31u) {
                 float sx = float(src_y[idx + 1u]) - s0, px = float(pred_y[idx + 1u]) - p0;
                 d += px * px - 8.0f * sx * sx;
+                f += false_edge(px, sx);
+                g += sx * sx;
             }
             if (r < 31u) {
                 float sy = float(src_y[idx + u.width]) - s0, py = float(pred_y[idx + u.width]) - p0;
                 d += py * py - 8.0f * sy * sy;
+                f += false_edge(py, sy);
+                g += sy * sy;
             }
-            extra += r < 16u ? float2(d, 0.0f) : float2(0.0f, d);
+            float2 half_mask = r < 16u ? float2(1.0f, 0.0f) : float2(0.0f, 1.0f);
+            extra += d * half_mask;
+            lines += f * half_mask;
+            detail += g * half_mask;
         }
         float2 left = simd_sum(tid < 16u ? extra : float2(0.0f));
         float2 right = simd_sum(tid < 16u ? float2(0.0f) : extra);
-        ghost = max(max(left.x, left.y), max(right.x, right.y)) > 40.0f * 1024.0f;
+        ghost = (uniform_pan || hc_inter_accept) && max(max(left.x, left.y), max(right.x, right.y)) > 40.0f * 1024.0f;
+        float2 ll = simd_sum(tid < 16u ? lines : float2(0.0f)), lr = simd_sum(tid < 16u ? float2(0.0f) : lines);
+        float2 dl = simd_sum(tid < 16u ? detail : float2(0.0f)), dr = simd_sum(tid < 16u ? float2(0.0f) : detail);
+        ghost = ghost || any(ll > FALSE_EDGE_REFUSE && (repaint || dl < SMOOTH_DETAIL))
+                      || any(lr > FALSE_EDGE_REFUSE && (repaint || dr < SMOOTH_DETAIL));
         if (ghost) {
             uniform_pan = false;
             hc_inter_accept = false;
         }
     }
     bool accept_32 = false;
-    if ((!best_has_resid && !skip_resid && !dc_drift_32 && sse_nr <= u.lambda * 12.0f)
-        || (!best_has_resid && skip_resid && best_rr.sse < 1e29f && sse_nr <= u.lambda * 4.0f)
-        || best_cost32 <= u.lambda * 22.0f
+    if ((!ghost && !best_has_resid && !skip_resid && !dc_drift_32 && sse_nr <= u.lambda * 12.0f)
+        || (!ghost && !best_has_resid && skip_resid && best_rr.sse < 1e29f && sse_nr <= u.lambda * 4.0f)
+        || (!ghost && best_cost32 <= u.lambda * 22.0f)
         || uniform_pan
         || hc_inter_accept) {
         accept_32 = true;
@@ -8835,7 +8956,10 @@ kernel void k_enc_mb16_pass2b(
     if (u.is_key == 0u && (u.enable_flags & EF_REFINE_PASS) == 0u) {
         device const uint* cur_bgr = src_bgr_ro(src_bgr_dpb, u.cur_src_idx, u);
         device const uint* prev0_bgr = src_bgr_ro(src_bgr_dpb, u.prev0_src_idx, u);
-        if (tg_rect_exact_match_bgr_mt<MB16_TG>(cur_bgr, prev0_bgr, u.width, u.height, x0, y0, 16u, 16u, 0, 0, tg_red, tid)) {
+        if (tg_rect_exact_match_bgr_mt<MB16_TG>(cur_bgr, prev0_bgr, u.width, u.height, x0, y0, 16u, 16u, 0, 0, tg_red, tid)
+            && (u.qstep <= GHOST_CHECK_QSTEP
+                || recon_false_edges<MB16_TG, 16u>(ycc_plane_ro(cur_ycc, 0u, u), recon_plane_ro(recon_dpb, u.prev0_recon_idx, 0u, u),
+                                                   u.width, u.height, x0, y0, tg_red, tid) <= FALSE_EDGE_REPAINT * 0.5f)) {
             tg_copy_rect_recon<MB16_TG>(recon_dpb, u.prev0_recon_idx, recon_dpb, u.cur_recon_idx, x0, y0, 16u, u, tid);
             tg_mark_ready_rect(ready, bx0, by0, 2u, u.bw, u.bh, 1u, tid);
             if (tid == 0u) {
@@ -9069,7 +9193,8 @@ kernel void k_enc_mb16_pass2b(
                 tg_read_block_plane<MB16_TG>(recon_plane_ro(recon_dpb, u.prev0_recon_idx, 1u, u), u.width, u.height, x0, y0, 16u, tg_pco, tid);
                 tg_read_block_plane<MB16_TG>(recon_plane_ro(recon_dpb, u.prev0_recon_idx, 2u, u), u.width, u.height, x0, y0, 16u, tg_pcg, tid);
                 float sse0 = tg_plane_sse3_mt<MB16_TG>(tg_sy, tg_py, tg_sco, tg_pco, tg_scg, tg_pcg, 256u, tg_red, tid);
-                float cost0 = sse0 + u.lambda * sym_cost(lut, CTX_MB16_MODE, 0u);
+                float cost0 = sse0 + u.lambda * sym_cost(lut, CTX_MB16_MODE, 0u)
+                    + (u.qstep > GHOST_CHECK_QSTEP ? FALSE_EDGE_WEIGHT * tg_false_edges<MB16_TG, 16u>(tg_sy, tg_py, tg_red, tid) : 0.0f);
                 if (cost0 < best_cost) {
                     best_cost = cost0; best_kind = MB16_SKIP_ZERO; best_has_resid = 0u;
                 }
@@ -9080,7 +9205,8 @@ kernel void k_enc_mb16_pass2b(
                     tg_read_block_plane<MB16_TG>(recon_plane_ro(recon_dpb, u.golden_recon_idx, 1u, u), u.width, u.height, x0, y0, 16u, tg_pco, tid);
                     tg_read_block_plane<MB16_TG>(recon_plane_ro(recon_dpb, u.golden_recon_idx, 2u, u), u.width, u.height, x0, y0, 16u, tg_pcg, tid);
                     float sseg = tg_plane_sse3_mt<MB16_TG>(tg_sy, tg_py, tg_sco, tg_pco, tg_scg, tg_pcg, 256u, tg_red, tid);
-                    float costg = sseg + u.lambda * sym_cost(lut, CTX_MB16_MODE, 5u);
+                    float costg = sseg + u.lambda * sym_cost(lut, CTX_MB16_MODE, 5u)
+                        + (u.qstep > GHOST_CHECK_QSTEP ? FALSE_EDGE_WEIGHT * tg_false_edges<MB16_TG, 16u>(tg_sy, tg_py, tg_red, tid) : 0.0f);
                     if (costg < best_cost) {
                         best_cost = costg; best_kind = MB16_SKIP_GOLDEN; best_has_resid = 0u;
                     }
@@ -9101,7 +9227,8 @@ kernel void k_enc_mb16_pass2b(
                     }
                     mb_inter_mv_bits = sym_cost(lut, CTX_MB16_MODE, 1u) + cost_mv_spec_lut(lut, mb_inter_mv_base, mb_inter_dx, mb_inter_dy, has_globals);
                     float sse_nr = tg_plane_sse3_mt<MB16_TG>(tg_sy, tg_py, tg_sco, tg_pco, tg_scg, tg_pcg, 256u, tg_red, tid);
-                    float cost_nr = sse_nr + u.lambda * (mb_inter_mv_bits + sym_cost(lut, CTX_HAS_RESID, 0u));
+                    float cost_nr = sse_nr + u.lambda * (mb_inter_mv_bits + sym_cost(lut, CTX_HAS_RESID, 0u))
+                        + (u.qstep > GHOST_CHECK_QSTEP ? FALSE_EDGE_WEIGHT * tg_false_edges<MB16_TG, 16u>(tg_sy, tg_py, tg_red, tid) : 0.0f);
                     if (cost_nr < best_cost) {
                         best_cost = cost_nr; best_kind = MB16_INTER; best_param = uchar(mb_inter_mv_base);
                         best_has_resid = 0u; best_mv_dx = short(mb_inter_dx); best_mv_dy = short(mb_inter_dy);
@@ -9177,7 +9304,8 @@ kernel void k_enc_mb16_pass2b(
             tg_py, nullptr, nullptr, tg_small, tg_raw, tg_raw, tg_red, tid, r16_y_pre, r16_yb, r16_yd
         );
         if (m_stage == 0u) {
-            float cost_r = rr.sse + u.lambda * (mb_inter_mv_bits + sym_cost(lut, CTX_HAS_RESID, 1u) + rr.bits);
+            float cost_r = rr.sse + u.lambda * (mb_inter_mv_bits + sym_cost(lut, CTX_HAS_RESID, 1u) + rr.bits)
+                + (u.qstep > GHOST_CHECK_QSTEP ? FALSE_EDGE_WEIGHT * tg_false_edges<MB16_TG, 16u>(tg_sy, tg_py, tg_red, tid) : 0.0f);
             if (cost_r < best_cost) {
                 best_cost = cost_r; best_kind = MB16_INTER; best_param = uchar(mb_inter_mv_base);
                 best_has_resid = 1u; best_mv_dx = short(mb_inter_dx); best_mv_dy = short(mb_inter_dy);
@@ -9587,6 +9715,10 @@ kernel void k_enc_b8_pass2b(
             ? (!simd_any(cur_p0 != prev0_bgr[(y0 + r0_l) * u.width + (x0 + c_l)]
                       || cur_p1 != prev0_bgr[(y0 + r0_l + 4u) * u.width + (x0 + c_l)]))
             : tg_rect_exact_match_bgr(cur_bgr, prev0_bgr, u.width, u.height, x0, y0, 8u, 8u, 0, 0, tid);
+        if (eq_prev0 && u.qstep > GHOST_CHECK_QSTEP) {
+            eq_prev0 = recon_false_edges<32u, 8u>(ycc_plane_ro(cur_ycc, 0u, u), recon_plane_ro(recon_dpb, u.prev0_recon_idx, 0u, u),
+                                                  u.width, u.height, x0, y0, nullptr, tid) <= FALSE_EDGE_REPAINT * 0.25f;
+        }
         if (eq_prev0) {
             tg_copy_rect_recon(recon_dpb, u.prev0_recon_idx, recon_dpb, u.cur_recon_idx, x0, y0, 8u, u, tid);
             if (tid == 0u) {
@@ -9829,7 +9961,8 @@ kernel void k_enc_b8_pass2b(
                 tg_read_block_plane(recon_plane_ro(recon_dpb, u.prev0_recon_idx, 2u, u), u.width, u.height, x0, y0, 8u, tg_pcg, tid);
                 sse0 = tg_plane_sse3_mt<32u>(tg_sy, tg_py, tg_sco, tg_pco, tg_scg, tg_pcg, 64u, nullptr, tid);
                 if (!lossless || sse0 == 0.0f) {
-                    float cost0 = sse0 + u.lambda * sym_cost(lut, CTX_B8_MODE, 0u);
+                    float cost0 = sse0 + u.lambda * sym_cost(lut, CTX_B8_MODE, 0u)
+                        + ((u.qstep > GHOST_CHECK_QSTEP && !lossless) ? FALSE_EDGE_WEIGHT * tg_false_edges<32u, 8u>(tg_sy, tg_py, nullptr, tid) : 0.0f);
                     have_best = true; best_cost = cost0;
                     best_d.kind = B8_SKIP_ZERO; best_d.has_resid = 0u; best_d.rd_cost = cost0;
                     for (uint i = tid; i < 64u; i += 32u) { tg_by[i] = tg_py[i]; tg_bco[i] = tg_pco[i]; tg_bcg[i] = tg_pcg[i]; }
@@ -9841,7 +9974,8 @@ kernel void k_enc_b8_pass2b(
                     tg_read_block_plane(recon_plane_ro(recon_dpb, u.golden_recon_idx, 1u, u), u.width, u.height, x0, y0, 8u, tg_pco, tid);
                     tg_read_block_plane(recon_plane_ro(recon_dpb, u.golden_recon_idx, 2u, u), u.width, u.height, x0, y0, 8u, tg_pcg, tid);
                     float sseg = tg_plane_sse3_mt<32u>(tg_sy, tg_py, tg_sco, tg_pco, tg_scg, tg_pcg, 64u, nullptr, tid);
-                    float costg = sseg + u.lambda * sym_cost(lut, CTX_B8_MODE, 6u);
+                    float costg = sseg + u.lambda * sym_cost(lut, CTX_B8_MODE, 6u)
+                        + ((u.qstep > GHOST_CHECK_QSTEP && !lossless) ? FALSE_EDGE_WEIGHT * tg_false_edges<32u, 8u>(tg_sy, tg_py, nullptr, tid) : 0.0f);
                     if ((!lossless || sseg == 0.0f) && (!have_best || costg < best_cost)) {
                         have_best = true;
                         best_cost = costg; best_d.kind = B8_SKIP_GOLDEN; best_d.has_resid = 0u; best_d.rd_cost = costg;
@@ -10008,7 +10142,8 @@ kernel void k_enc_b8_pass2b(
             if (stage == 2u) {
                 st2_mv_bits = sym_cost(lut, CTX_B8_MODE, 1u) + cost_mv_spec_lut(lut, st2_mv_base, st2_mv_dx, st2_mv_dy, has_globals);
                 float sse_nr = tg_plane_sse3_mt<32u>(tg_sy, tg_py, tg_sco, tg_pco, tg_scg, tg_pcg, 64u, nullptr, tid);
-                float cost_nr = sse_nr + u.lambda * (st2_mv_bits + sym_cost(lut, CTX_HAS_RESID, 0u));
+                float cost_nr = sse_nr + u.lambda * (st2_mv_bits + sym_cost(lut, CTX_HAS_RESID, 0u))
+                    + ((u.qstep > GHOST_CHECK_QSTEP && !lossless) ? FALSE_EDGE_WEIGHT * tg_false_edges<32u, 8u>(tg_sy, tg_py, nullptr, tid) : 0.0f);
                 if ((!lossless || sse_nr == 0.0f) && (!have_best || cost_nr < best_cost)) {
                     have_best = true;
                     best_cost = cost_nr;
@@ -10093,7 +10228,8 @@ kernel void k_enc_b8_pass2b(
                     }
                 }
             } else if (stage == 5u) {
-                float cost_r = rr.sse + u.lambda * (inter_mv_bits + sym_cost(lut, CTX_HAS_RESID, 1u) + rr.bits);
+                float cost_r = rr.sse + u.lambda * (inter_mv_bits + sym_cost(lut, CTX_HAS_RESID, 1u) + rr.bits)
+                    + ((u.qstep > GHOST_CHECK_QSTEP && !lossless) ? FALSE_EDGE_WEIGHT * tg_false_edges<32u, 8u>(tg_sy, tg_oy, nullptr, tid) : 0.0f);
                 if (!have_best || cost_r < best_cost) {
                     have_best = true; best_cost = cost_r;
                     best_d.kind = B8_INTER; best_d.param = uchar(inter_mv_base); best_d.has_resid = 1u;
