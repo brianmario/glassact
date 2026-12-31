@@ -535,8 +535,18 @@ The animated part keeps its quantizer (q 8 on every frame at 60 Hz, as before). 
 | scroll-win, 40 Mbit/s | 14.47 → 11.13 MB | 57.6 → 64.9 dB | 62 → 42 ms |
 | movie, app-switch, 40 Mbit/s | unchanged (no slices) | | |
 
-**Over 10 %:** on slower links the bytes go up because the still part used to stay damaged and is now
-repaired; at 5 Mbit/s that also costs delay, in the first moments before the link estimate falls.
+**The rise at 12 Mbit/s is timing, not extra data.** Those runs stop 2 s after the last frame, before
+either build has finished the lossless settle. Run until the canvas is exact (`--settle-s 8`), the same
+trace takes 6.66 → 6.11 MB and gets there 2.1 s sooner (last settle slice at 13.3 → 11.3 s): slices add
+0.35 MB, the refine 0.49, and the motion and settle need 1.41 less.
+
+**Over 10 %:** at 5 Mbit/s the p95 delay rises 21 %, in the first moments before the link estimate falls.
+Bytes there, up 12 %, were only measured with the short settle.
+
+**HEVC and AV1** clean up through lossless tiles instead: any tile still for 1 s, once wide changes have
+been quiet for 2 s, whatever else moves. On the 60 Hz animating clip Hybrid AV1 left 91 marked blocks
+2.3 s in and none by 3.9 s; HEVC left none. Run to exact at 12 Mbit/s, the window trace cost them 9.8 MB
+(Hybrid AV1 + HEVC) and 10.7 MB (HEVC) in tiles, video and sync frames, against 6.6 MB for GSC4.
 
 **Not helped:** a screen that goes still right after the motion (Show Desktop with nothing else moving),
 on a warmed-up stream, codes byte for byte as before: its one refine already ran, 0.2 s after.
