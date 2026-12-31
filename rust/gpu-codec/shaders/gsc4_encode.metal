@@ -84,6 +84,7 @@ constant uchar MB16_INTRA       = 2u;
 constant uchar MB16_SOLID       = 3u;
 constant uchar MB16_SPLIT8      = 4u;
 constant uchar MB16_SKIP_GOLDEN = 5u;
+constant uchar MB16_DEFERRED    = 254u; // pass 2B to route_deferred only, never coded
 constant uchar MB16_UNDECIDED   = 255u;
 
 constant uchar B8_SKIP_ZERO     = 0u;
@@ -5580,6 +5581,77 @@ inline float tg_mb16_split8_ui_proxy_32(
     return lambda * split8_hdr_bits + simd_sum(child_c) * 0.125f;
 }
 
+// Zero-barrier, zero-TG-SRAM 32-lane smoothness check over a 16x16 block in `tg_sy/sco/scg`.
+// Covers all 240 horizontal and 240 vertical 1-px neighbor pairs (including the 8x8 split
+// midlines `x = 7->8` and `y = 7->8`) with one load per pixel and no early loop exit.
+inline bool tg_is_smooth_16_32(
+    const threadgroup short* sy16,
+    const threadgroup short* sco16,
+    const threadgroup short* scg16,
+    uint tid
+) {
+    uint col = tid & 15u;
+    uint r_base = (tid >> 4) * 8u;
+    int max_step_y = 0;
+    int max_step_c = 0;
+    uint grad_y2 = 0u;
+    uint grad_c2 = 0u;
+    int first_y = 0, first_co = 0, first_cg = 0;
+    int prev_y = 0, prev_co = 0, prev_cg = 0;
+    #pragma clang loop unroll(disable)
+    for (uint k = 0u; k < 8u; ++k) {
+        uint idx = ((r_base + k) << 4) | col;
+        int yv = int(sy16[idx]);
+        int cov = int(sco16[idx]);
+        int cgv = int(scg16[idx]);
+        if (k == 0u) {
+            first_y = yv;
+            first_co = cov;
+            first_cg = cgv;
+        } else {
+            int dy = abs(yv - prev_y);
+            int dco = abs(cov - prev_co);
+            int dcg = abs(cgv - prev_cg);
+            max_step_y = max(max_step_y, dy);
+            max_step_c = max(max_step_c, max(dco, dcg));
+            grad_y2 += uint(dy * dy);
+            grad_c2 += uint(dco * dco + dcg * dcg);
+        }
+        int ny = simd_shuffle_down(yv, 1u);
+        int nco = simd_shuffle_down(cov, 1u);
+        int ncg = simd_shuffle_down(cgv, 1u);
+        if (col < 15u) {
+            int dx = abs(ny - yv);
+            int dxco = abs(nco - cov);
+            int dxcg = abs(ncg - cgv);
+            max_step_y = max(max_step_y, dx);
+            max_step_c = max(max_step_c, max(dxco, dxcg));
+            grad_y2 += uint(dx * dx);
+            grad_c2 += uint(dxco * dxco + dxcg * dxcg);
+        }
+        prev_y = yv;
+        prev_co = cov;
+        prev_cg = cgv;
+    }
+    int row8_y = simd_shuffle_down(first_y, 16u);
+    int row8_co = simd_shuffle_down(first_co, 16u);
+    int row8_cg = simd_shuffle_down(first_cg, 16u);
+    if (tid < 16u) {
+        int dy = abs(row8_y - prev_y);
+        int dco = abs(row8_co - prev_co);
+        int dcg = abs(row8_cg - prev_cg);
+        max_step_y = max(max_step_y, dy);
+        max_step_c = max(max_step_c, max(dco, dcg));
+        grad_y2 += uint(dy * dy);
+        grad_c2 += uint(dco * dco + dcg * dcg);
+    }
+    int msy = simd_max(max_step_y);
+    int msc = simd_max(max_step_c);
+    uint gy2 = simd_sum(grad_y2);
+    uint gc2 = simd_sum(grad_c2);
+    return (msy <= 16) && (msc <= 24) && (gy2 <= 4096u) && (gc2 <= 12288u);
+}
+
 // Zero-barrier 32-lane check for sharp 1-px UI text/borders on a flat background inside a 32x32 SB.
 // Prevents `uniform_pan` / `uniform_key` from short-circuiting the `4x16x16` split probe on text cards
 // while preserving the full `0.56 * q_px^2 * 1024` non-split ceiling on natural photos and smooth ramps.
@@ -8976,6 +9048,10 @@ kernel void k_enc_mb16_pass2b(
         ? tg_mb16_split8_ui_proxy_32(tg_sy, tg_sco, tg_scg, u.lambda, sym_cost(lut, CTX_MB16_MODE, 4u), tid, true, true)
         : 1e30f;
     bool fast_bimodal_split = effort_fastest && (fast_ui_split < 1e29f) && (u.qstep <= 240);
+    // A smooth block that inter can't match goes straight to pass 3A: the 8x8 search usually ends up deferring it anyway.
+    bool defer_smooth_16 = (u.qstep > GHOST_CHECK_QSTEP) && (u.is_key == 0u) && !has_coarse
+                        && !(fast_ui_split < 1e29f)
+                        && tg_is_smooth_16_32(tg_sy, tg_sco, tg_scg, tid);
 
     bool inter_ok = true;
     uint mb_inter_mv_base = 0u, mb_inter_ridx = 0u;
@@ -9352,18 +9428,22 @@ kernel void k_enc_mb16_pass2b(
         }
     } else {
         if (tid == 0u) {
+            bool defer_mb16_direct = defer_smooth_16 && !inter_ok;
             GpuMb16Dec d;
-            d.kind = MB16_SPLIT8; d.param = 0u; d.has_resid = 0u; d.tx_y = 0u;
+            d.kind = defer_mb16_direct ? MB16_DEFERRED : MB16_SPLIT8;
+            d.param = 0u; d.has_resid = 0u; d.tx_y = 0u;
             d.chroma_mode = 0u; d._pad0 = 0u; d.mv_dx_q = 0; d.mv_dy_q = 0;
             d.solid_y = 0; d.solid_co = 0; d.solid_cg = 0;
             d.off_y = -1; d.off_co = -1; d.off_cg = -1; d._pad1 = 0u;
             mb16_dec[mi] = d;
-            for (uint dy = 0u; dy < 2u; ++dy) {
-                for (uint dx = 0u; dx < 2u; ++dx) {
-                    uint bi = (by0 + dy) * u.bw + (bx0 + dx);
-                    uint p = atomic_fetch_add_explicit(&counters[CNT_WL_B8_PASS2B], 1u, memory_order_relaxed);
-                    wl_b8_pass2b[p] = bi;
-                    bump_indirect_1(indirect, IND_B8_PASS2B);
+            if (!defer_mb16_direct) {
+                for (uint dy = 0u; dy < 2u; ++dy) {
+                    for (uint dx = 0u; dx < 2u; ++dx) {
+                        uint bi = (by0 + dy) * u.bw + (bx0 + dx);
+                        uint p = atomic_fetch_add_explicit(&counters[CNT_WL_B8_PASS2B], 1u, memory_order_relaxed);
+                        wl_b8_pass2b[p] = bi;
+                        bump_indirect_1(indirect, IND_B8_PASS2B);
+                    }
                 }
             }
         }
@@ -10151,8 +10231,8 @@ kernel void k_enc_b8_pass2b(
 
 kernel void k_enc_route_deferred(
     device const uint* wl_mb16_active [[buffer(0)]],
-    device const GpuMb16Dec* mb16_dec [[buffer(1)]],
-    device const GpuB8Dec* b8_dec [[buffer(2)]],
+    device GpuMb16Dec* mb16_dec [[buffer(1)]],
+    device GpuB8Dec* b8_dec [[buffer(2)]],
     device uint* wl_mb16_intra [[buffer(3)]],
     device uint* wl_b8_even_intra [[buffer(4)]],
     device uint* wl_b8_odd [[buffer(5)]],
@@ -10165,11 +10245,34 @@ kernel void k_enc_route_deferred(
     uint n_mb = atomic_load_explicit(&counters[CNT_WL_MB16_ACTIVE], memory_order_relaxed);
     if (gid >= n_mb) return;
     uint mi = wl_mb16_active[gid];
-    if (mb16_dec[mi].kind != MB16_SPLIT8) return;
+    uchar mk = mb16_dec[mi].kind;
     uint my_g = mi / u.mb_cols;
     uint mx_g = mi % u.mb_cols;
     uint bx0 = mx_g * 2u;
     uint by0 = my_g * 2u;
+    if (mk == MB16_DEFERRED) {
+        // Pre-set `MB16_SPLIT8` and reset stale previous-frame `b8_dec` slots to `B8_DEFERRED`
+        // in case `k_enc_pass3a_mb16` rejects 16x16 intra and splits to `Even8` + `Odd8`.
+        mb16_dec[mi].kind = MB16_SPLIT8;
+        GpuB8Dec bd;
+        bd.kind = B8_DEFERRED; bd.param = 0u; bd.has_resid = 0u;
+        bd.tx_y = 0u; bd.split_4x4 = 0u; bd.chroma_mode = 0u;
+        bd.mv_dx = 0; bd.mv_dy = 0; bd._pad = 0u;
+        bd.off_y[0] = -1; bd.off_y[1] = -1; bd.off_y[2] = -1; bd.off_y[3] = -1;
+        bd.off_co = -1; bd.off_cg = -1; bd.rd_cost = 1e30f;
+        for (uint dy = 0u; dy < 2u; ++dy) {
+            if (by0 + dy >= u.bh) continue;
+            for (uint dx = 0u; dx < 2u; ++dx) {
+                if (bx0 + dx >= u.bw) continue;
+                b8_dec[(by0 + dy) * u.bw + (bx0 + dx)] = bd;
+            }
+        }
+        uint p = atomic_fetch_add_explicit(&counters[CNT_WL_MB16_INTRA], 1u, memory_order_relaxed);
+        wl_mb16_intra[p] = mi;
+        bump_indirect_1(indirect, IND_PASS3A_MB16);
+        return;
+    }
+    if (mk != MB16_SPLIT8) return;
     bool full_16 = (bx0 + 2u <= u.bw) && (by0 + 2u <= u.bh);
 
     uint def_cnt = 0u;
