@@ -313,4 +313,29 @@ struct LockOnDisconnectTests {
             new.server.stop()
         }
     }
+
+    @Test func leavingAScreenThatIsLockedOwesNothingMore() async {
+        await withDirectory { dir in
+            let mac = FakeMac(locked: true)
+            let host = await Host(mac, dir)
+            await host.connect()
+            await host.viewerLeaves()
+            #expect(await Self.until { !owed(dir) })
+            mac.locked = false // someone signs in at the Mac during the grace
+            #expect(await staysUnlocked(mac))
+            host.server.stop()
+        }
+    }
+
+    @Test func aSessionTheHostCouldNotGoOnWithStillLocks() async {
+        await withDirectory { dir in
+            let mac = FakeMac(locked: true)
+            let host = await Host(mac, dir)
+            await host.connect()
+            mac.locked = false
+            host.server.endViewerSession(status: "capture failed")
+            #expect(await Self.until { mac.locks == 1 })
+            host.server.stop()
+        }
+    }
 }

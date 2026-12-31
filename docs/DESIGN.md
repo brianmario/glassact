@@ -3748,8 +3748,10 @@ automatic checks.
     a viewer that reconnects within 30 s keeps the first answer, and otherwise
     it locks. The record counts for 5 min after the Host last ran, in the same
     login session of the same boot. It goes once the screen locks with
-    no viewer connected (by the Host or by anyone), when the setting is
-    turned off, or when the session is ended from the Host. An agent's
+    no viewer connected (by the Host or by anyone) or is locked as the
+    viewer leaves, when the setting is
+    turned off, or when someone ends the session at the Host (a session that
+    ends because capture failed still locks). An agent's
     session never owes a lock, but if one connects while a person's is owed,
     the screen locks when the agent leaves. A Host that quits and isn't opened again leaves the
     screen as it is.

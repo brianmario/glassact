@@ -759,6 +759,12 @@ public final class HostShareServer: @unchecked Sendable {
         pendingLock?.cancel()
         pendingLock = nil
         clearLockDebt()
+        endViewerSession(status: status)
+    }
+
+    /// Main thread. Ends the live session as `disconnectViewer` does, but keeps a lock that is
+    /// owed: for a session the Host can't go on with, not one a person at this Mac ended.
+    func endViewerSession(status: String) {
         guard let targetTransport = transport else { return }
         let tid = ObjectIdentifier(targetTransport)
         disconnectingTransportID = tid
@@ -1208,7 +1214,7 @@ public final class HostShareServer: @unchecked Sendable {
                 phase = .needsScreenRecording
             }
             emitStatus("capture failed: \(reason)")
-            if transport != nil { disconnectViewer(status: "capture failed — ending the session") }
+            if transport != nil { endViewerSession(status: "capture failed — ending the session") }
         case .stoppedFromMenuBar:
             captureScope.setCaptureActive(false)
             disconnectViewer(status: "sharing stopped from the menu bar — viewer disconnected")
@@ -1324,6 +1330,11 @@ public final class HostShareServer: @unchecked Sendable {
         }
         guard lockedWhenViewerArrived else {
             emitStatus("viewer gone — leaving the screen unlocked, as it was when the viewer connected")
+            return
+        }
+        guard options.screenLock.reading() != true else {
+            // Whoever unlocks it from here on is at the Mac: don't lock it under them.
+            clearLockDebt()
             return
         }
         let delay = clean ? 1 : options.lockGraceSeconds
@@ -1831,7 +1842,7 @@ public final class HostShareServer: @unchecked Sendable {
                     self.inputInjector.placePointer(at: point)
                 },
                 disconnectViewer: { [weak self] status in
-                    self?.disconnectViewer(status: status)
+                    self?.endViewerSession(status: status)
                 },
                 onStatus: { [weak self] msg in self?.emitStatus(msg) },
                 activeCaptureColorMode: { [weak self] in self?.captureColorMode ?? .sRGB8 },
@@ -2663,7 +2674,7 @@ public final class HostShareServer: @unchecked Sendable {
                     if !onPurpose || self.captureWanted {
                         self.resetWarmCaptureColorToSRGBIfNeeded()
                     }
-                    if self.isListening && hadSession && !here && (!agentLeft || self.lockedWhenViewerArrived) {
+                    if self.isListening && hadSession && ((!here && !agentLeft) || self.lockedWhenViewerArrived) {
                         self.scheduleLockAfterDisconnect(clean: onPurpose)
                     }
                     if self.isRunning { self.scheduleCaptureStop(clean: onPurpose) }
