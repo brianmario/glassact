@@ -1198,6 +1198,9 @@ first negotiated codec whose encoder starts; START carries its id.
   second exit skip the code after it. Before writing a block's tokens the encoder
   checks that its decision is one this frame can have (`DecisionLimits`); if any
   isn't, the frame isn't sent, and the next one is a key frame.
+  **Old detail is refused:** above `q` 39, a 32×32 motion match that a shortcut would
+  take on error alone is split instead when a 16×16 quadrant has far more detail
+  than the source, or old window text stays on the background it uncovered.
   `GSCRegionEncoder` runs on all `Apple7+` Apple-silicon Macs (M1+) using strictly
   32-bit `atomic_uint` Metal atomics (including 32-bit coordinate-ordered
   `ref_hash_tables`, `28 MiB` across 7 DPB slots), pairs 26 core BGRA compute

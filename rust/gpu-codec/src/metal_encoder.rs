@@ -6722,4 +6722,96 @@ mod tests {
             assert!(iters <= 12, "progressive settle did not converge");
         }
     }
+
+    #[test]
+    fn a_coarse_frame_leaves_no_window_text_on_the_background_it_uncovers() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        // Two windows of text slide apart over a smooth background, most of the picture changing each frame, at the
+        // coarse steps heavy motion uses. A shortcut in `k_enc_sb32_inter` used to code uncovered background as a
+        // motion match with the old text still in it.
+        let (w, h) = (2560usize, 1472usize);
+        let background = |x: usize, y: usize| -> i32 { 60 + (x * 70 / w + y * 90 / h) as i32 };
+        let text = |x: usize, y: usize| -> i32 {
+            let (cell_x, cell_y) = (x / 12, y / 24);
+            let hash = (cell_x * 7919 + cell_y * 104_729) % 97;
+            let (lx, ly) = (x % 12, y % 24);
+            let ink =
+                (4..18).contains(&ly) && (lx % 5 == (hash % 5)) || (ly == 4 + hash % 13 && lx < 9);
+            if ink && !hash.is_multiple_of(6) {
+                20
+            } else {
+                250
+            }
+        };
+        // Which background pixels a frame shows, and the frame itself.
+        let frame = |shift: usize| -> (Vec<u8>, Vec<bool>) {
+            let (mut bgra, mut open) = (vec![255u8; w * h * 4], vec![false; w * h]);
+            for y in 0..h {
+                for x in 0..w {
+                    let left = x + shift < w / 2;
+                    let right = x >= w / 2 + shift;
+                    let v = if left {
+                        text(x + shift, y)
+                    } else if right {
+                        text(x - shift, y + shift / 3)
+                    } else {
+                        open[y * w + x] = true;
+                        background(x, y)
+                    };
+                    let at = (y * w + x) * 4;
+                    bgra[at..at + 3].fill(v as u8);
+                }
+            }
+            (bgra, open)
+        };
+        for (effort, high_churn_fast) in [(0u8, false), (0, true), (1, false), (2, false)] {
+            for q in [40u8, 42, 46, 48] {
+                let config = EncoderConfig {
+                    q,
+                    effort,
+                    high_churn_fast,
+                    clamp_chroma_420: true,
+                    ..Default::default()
+                };
+                let mut enc = MetalEncoderSession::new_sized(config, w, h).expect("encoder");
+                let mut dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+                let mut ghosts = 0;
+                for (i, shift) in [0usize, 90, 260, 520, 860].into_iter().enumerate() {
+                    let (bgra, open) = frame(shift);
+                    let (bytes, _) = enc
+                        .encode_bgra_strided_borrow(&bgra, w * 4, w, h, i == 0)
+                        .expect("encode");
+                    let out = dec.decode_frame(bytes).expect("decode");
+                    assert_eq!(enc.recon_ycc(), out, "q {q} effort {effort} frame {i}");
+                    let out = out.to_bgra();
+                    // A ghost: a 16x16 block of plain background decoded with hard edges in it.
+                    for y0 in (0..h).step_by(16) {
+                        for x0 in (0..w).step_by(16) {
+                            if !(0..16)
+                                .all(|y| open[(y0 + y) * w + x0] && open[(y0 + y) * w + x0 + 15])
+                            {
+                                continue;
+                            }
+                            let green = |x: usize, y: usize| out[((y0 + y) * w + x0 + x) * 4 + 1];
+                            let edges = (0..15 * 15)
+                                .map(|i| (i % 15, i / 15))
+                                .filter(|&(x, y)| {
+                                    let v = green(x, y);
+                                    v.abs_diff(green(x + 1, y)) > 48
+                                        || v.abs_diff(green(x, y + 1)) > 48
+                                })
+                                .count();
+                            ghosts += usize::from(edges > 8);
+                        }
+                    }
+                }
+                assert_eq!(
+                    ghosts, 0,
+                    "blocks with old text at q {q}, effort {effort}, high churn {high_churn_fast}"
+                );
+            }
+        }
+    }
 }
