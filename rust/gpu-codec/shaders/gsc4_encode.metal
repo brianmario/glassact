@@ -65,6 +65,9 @@ constant float W_CG = 0.55f * 0.25f;
 constant float W_PATCH_CO = 1.0f / 6.0f;
 constant float W_PATCH_CG = 0.25f;
 
+// `k_enc_sb32_inter` checks shortcut matches for old detail above this step (q 39); finer output is unchanged.
+constant int GHOST_CHECK_QSTEP = 108;
+
 // Decision kinds
 constant uchar SB32_SKIP_ZERO   = 0u;
 constant uchar SB32_GLOBAL_SKIP = 1u;
@@ -7674,6 +7677,40 @@ kernel void k_enc_sb32_inter(
                             && !bimodal_ui
                             && (u.qstep >= 64)
                             && (best_cost32 < 1.25f * u.q_px * u.q_px * 1024.0f));
+    // The two limits above grow with q_px^2, so at coarse steps (q >= 40) they pass a match that carries old text
+    // onto a smooth background, and neighbours then copy it. Refuse a match with a 16x16 quadrant that has far more
+    // detail than the source; a whole-block sum hides a small piece of text.
+    bool ghost = false;
+    float match_sse = best_has_resid ? best_rr.sse : sse_nr;
+    if (u.qstep > GHOST_CHECK_QSTEP && (uniform_pan || hc_inter_accept) && match_sse > 28.0f * 1024.0f) {
+        threadgroup_barrier(mem_flags::mem_device); // other threads wrote the prediction read here
+        device const short* src_y = ycc_plane_ro(cur_ycc, 0u, u);
+        device const short* pred_y = recon_plane_ro(recon_dpb, u.cur_recon_idx, 0u, u);
+        // Each thread takes one column: .x is its top 16 rows, .y the bottom 16.
+        float2 extra = float2(0.0f);
+        #pragma clang loop unroll(disable)
+        for (uint r = 0u; r < 32u; ++r) {
+            uint idx = (y0 + r) * u.width + x0 + tid;
+            float s0 = float(src_y[idx]), p0 = float(pred_y[idx]);
+            float d = 0.0f;
+            if (tid < 31u) {
+                float sx = float(src_y[idx + 1u]) - s0, px = float(pred_y[idx + 1u]) - p0;
+                d += px * px - 8.0f * sx * sx;
+            }
+            if (r < 31u) {
+                float sy = float(src_y[idx + u.width]) - s0, py = float(pred_y[idx + u.width]) - p0;
+                d += py * py - 8.0f * sy * sy;
+            }
+            extra += r < 16u ? float2(d, 0.0f) : float2(0.0f, d);
+        }
+        float2 left = simd_sum(tid < 16u ? extra : float2(0.0f));
+        float2 right = simd_sum(tid < 16u ? float2(0.0f) : extra);
+        ghost = max(max(left.x, left.y), max(right.x, right.y)) > 40.0f * 1024.0f;
+        if (ghost) {
+            uniform_pan = false;
+            hc_inter_accept = false;
+        }
+    }
     bool accept_32 = false;
     if ((!best_has_resid && !skip_resid && !dc_drift_32 && sse_nr <= u.lambda * 12.0f)
         || (!best_has_resid && skip_resid && best_rr.sse < 1e29f && sse_nr <= u.lambda * 4.0f)
@@ -7681,7 +7718,7 @@ kernel void k_enc_sb32_inter(
         || uniform_pan
         || hc_inter_accept) {
         accept_32 = true;
-    } else if (best_cost32 < 0.65f * u.q_px * u.q_px * 1024.0f) {
+    } else if (!ghost && best_cost32 < 0.65f * u.q_px * u.q_px * 1024.0f) {
         // Fast single-SIMD Parseval 4x16x16 split probe reusing ALREADY-WRITTEN exact 8-tap pred in cur_recon!
         threadgroup short* sy16   = tg_a;
         threadgroup short* sco16  = tg_a + 256;

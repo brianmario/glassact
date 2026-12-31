@@ -504,6 +504,44 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### `GSC4` left old window text on the background it uncovered (2026-12-30)
+
+When windows slid away at a coarse step (`q` 40 and up), blocks of their text stayed on the wallpaper, repeated
+side by side, until a refine pass. Two shortcuts in `k_enc_sb32_inter` (`uniform_pan`, `hc_inter_accept`) took a
+motion match on error alone, and that limit grows with the step squared. It isn't tied to one GPU: an Apple M4
+Pro does it too. In a replay of similar motion the Host's rate control chose up to `q` 42.
+
+Above `q` 39, a match one of them would take is now refused if a 16×16 quadrant has far more detail than the
+source, and it goes straight to the split. Blocks of 32×32 with a luma error over 300, summed over the frames of
+two window-motion clips (26 and 14 frames, 2880×1600, effort 0; the bottom row of blocks is left out, where the
+clips have a dark line that isn't ghosting):
+
+| | Clip 1, `q` 42 | Clip 1, `q` 47 | Clip 2, `q` 42 | Clip 2, `q` 47 |
+|---|---|---|---|---|
+| Before | 336 | 1,482 | 333 | 458 |
+| After | **9** | **21** | **61** | **63** |
+
+At `q` 42, the 61 in clip 2 are all in one frame and gone in the next.
+
+`gpu-codec-bench --metal --no-score --frames 24`, 5K, Apple M4 Pro, six runs each with the order swapped, median
+ms an inter frame (load 2.7 to 4.3), and `glassact-bench pace --codec gsc4 --frames 180 --pending 3`, six runs each,
+median frames a second (load 2.7 to 6.4):
+
+| Trace | `q` 42 | `q` 47 | `pace` |
+|---|---|---|---|
+| `glassact-1795125212` (60 fps video) | 15.48 → 16.20 | 13.49 → 14.11 | 37.2 → 35.4 |
+| `glassact-1793736335` (movie) | 29.74 → 29.95 | 24.88 → 25.14 | 37.7 → 37.0 |
+
+Size changes by −0.1 to +0.2 % and PSNR-Y rises 0.08 to 0.15 dB. Output at `q` 39 and finer is byte-identical:
+14 traces, 8 frames each, at `q` 39 and 12 (effort 0), 28 (effort 1) and 39 (effort 2).
+
+Rejected on the way:
+- Turning both shortcuts off: no ghosts, but 3 to 4 times the encode time on dense video at `q` 42.
+- Comparing detail over the whole 32×32: limits loose enough to be cheap missed small pieces of text.
+- Also refusing a match worse than each quadrant's mean: the same counts, for more time.
+
+Not measured on an M1 or an M5 Ultra, or in a live session.
+
 ### `GSC4` on an M5 Ultra: threads skipped the code after a loop with two exits (2026-12-30)
 
 A Host on an M5 Ultra left marks on the Viewer's picture, and some frames failed to decode. In
