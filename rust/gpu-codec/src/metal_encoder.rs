@@ -117,6 +117,9 @@ const EF_HIGH_CHURN_FAST: u32 = 1 << 16;
 const EF_EFFORT_FAST: u32 = 1 << 17;
 const EF_EFFORT_FASTEST: u32 = 1 << 18;
 const EF_LOSSLESS: u32 = 1 << 19;
+const EF_REFINE_SLICE: u32 = 1 << 20;
+/// `GpuSb32Dec::flags` of a block a refine slice woke (the frame's other blocks really changed).
+const SB32_FLAG_REFINING: u8 = 3;
 
 /// Dynamic rate-control flags matching `GGSC_RATE_FLAG_*` in `glassact_gsc.h`.
 pub const RATE_FLAG_DISABLE_KEY_BOOST: u32 = 1 << 0;
@@ -549,6 +552,10 @@ pub struct MetalEncodeFastInfo {
     pub sb_changed: u32,
     pub sb_total: u32,
     pub sb_non_exact: u32,
+    /// The armed refine ran in this frame (a whole one doesn't when much of the screen changed).
+    pub refine_ran: bool,
+    /// A budgeted refine sweep (`set_refine_wake_budget`) has blocks left to look at.
+    pub refine_sweep_open: bool,
     pub timing: MetalEncodeTiming,
 }
 
@@ -1066,6 +1073,9 @@ pub struct MetalEncoderSession {
     arm_refine_pass: bool,
     lossless_max_wake_sbs: u32,
     lossless_wake_cursor: usize,
+    refine_max_wake_sbs: u32,
+    refine_wake_cursor: usize,
+    refine_sweep_open: bool,
     last_sb_non_exact: u32,
     /// Blocks the last frame's GPU passes left without a valid decision (none, unless the GPU faulted).
     bad_blocks: usize,
@@ -1230,6 +1240,9 @@ impl MetalEncoderSession {
             arm_refine_pass: false,
             lossless_max_wake_sbs: 0,
             lossless_wake_cursor: 0,
+            refine_max_wake_sbs: 0,
+            refine_wake_cursor: 0,
+            refine_sweep_open: false,
             last_sb_non_exact: 0,
             bad_blocks: 0,
             #[cfg(test)]
@@ -1294,6 +1307,8 @@ impl MetalEncoderSession {
         self.arm_refine_pass = false;
         self.lossless_max_wake_sbs = 0;
         self.lossless_wake_cursor = 0;
+        self.refine_wake_cursor = 0;
+        self.refine_sweep_open = false;
         self.last_sb_non_exact = 0;
         self.frame_index = 0;
     }
@@ -1309,6 +1324,19 @@ impl MetalEncoderSession {
     #[inline]
     pub fn set_refine_next_inter(&mut self, enable: bool) {
         self.arm_refine_pass = enable;
+    }
+
+    /// Limits the next refine pass (`set_refine_next_inter`) to `max_wake_sbs` `32x32` superblocks
+    /// (`0` = wake all, and only on a nearly still frame). A limited pass may share its frame with
+    /// real changes: each one continues a single sweep down the screen from where the last stopped,
+    /// and `refine_sweep_open` says whether the sweep has more to do. `restart` begins a new one.
+    #[inline]
+    pub fn set_refine_wake_budget(&mut self, max_wake_sbs: u32, restart: bool) {
+        self.refine_max_wake_sbs = max_wake_sbs;
+        if restart {
+            self.refine_wake_cursor = 0;
+            self.refine_sweep_open = false;
+        }
     }
 
     /// Sets the maximum number of non-exact `32x32` superblocks (`0` = wake all) to wake per
@@ -1570,6 +1598,8 @@ impl MetalEncoderSession {
         self.ref_hash_dirty = [true; DPB_POOL_FRAMES];
         self.arm_refine_pass = false;
         self.lossless_wake_cursor = 0;
+        self.refine_wake_cursor = 0;
+        self.refine_sweep_open = false;
         self.last_sb_non_exact = 0;
         Ok(())
     }
@@ -1896,6 +1926,8 @@ impl MetalEncoderSession {
             self.last_sb_changed_count = 0;
             self.arm_refine_pass = false;
             self.lossless_wake_cursor = 0;
+            self.refine_wake_cursor = 0;
+            self.refine_sweep_open = false;
         }
 
         let bw = width.div_ceil(8);
@@ -2243,6 +2275,8 @@ impl MetalEncoderSession {
             self.last_recon_buf_idx = cur_buf_idx;
             self.arm_refine_pass = false;
             self.last_sb_non_exact = if lossless { 0 } else { total_sbs as u32 };
+            self.refine_wake_cursor = 0;
+            self.refine_sweep_open = false;
         } else {
             // =========================================================================
             // INTER FRAME: CB 1 (Ingest + Diff + RefHash + GMV) -> optional CB 2!
@@ -2380,6 +2414,7 @@ impl MetalEncoderSession {
             // `SB32_SKIP_ZERO` superblocks whose `prev0_recon` carries high-Q motion distortion.
             let do_refine = std::mem::take(&mut self.arm_refine_pass);
             let settle_sb_cap = (total_sbs / 24).max(4);
+            let refine_slice = do_refine && self.refine_max_wake_sbs > 0;
             if lossless {
                 // Bit-exact progressive in-stream `q = 1` settle wakeup: inspect all `SB32_SKIP_ZERO`
                 // superblocks against `prev0_recon` on the GPU, then deterministically wake up to
@@ -2444,7 +2479,7 @@ impl MetalEncoderSession {
                     }
                 }
                 self.last_sb_non_exact = (non_exact - woken) as u32;
-            } else if do_refine && cb1_sb_changed <= settle_sb_cap {
+            } else if do_refine && (refine_slice || cb1_sb_changed <= settle_sb_cap) {
                 qstep = qstep.max(8);
                 chroma_qstep = EncoderConfig::chroma_qstep_for(qstep);
                 lambda = EncoderConfig::lambda_for(qstep) as f32;
@@ -2456,7 +2491,8 @@ impl MetalEncoderSession {
                 uniforms.enable_flags = (uniforms.enable_flags
                     & !(EF_SUB420_ONLY | EF_CHROMA_LF_ONLY))
                     | self.chroma_clamp_flags(qstep, true)
-                    | EF_REFINE_PASS;
+                    | EF_REFINE_PASS
+                    | if refine_slice { EF_REFINE_SLICE } else { 0 };
                 uniforms.refine_sse_thresh = (lambda * 12.0).max(96.0);
                 let t_gw_ref = Instant::now();
                 {
@@ -2480,8 +2516,43 @@ impl MetalEncoderSession {
                     gpu_exec_s += cb.commit_and_wait()?;
                 }
                 gpu_wall_s += t_gw_ref.elapsed().as_secs_f64();
-                let cnts_ref = self.counters_buf.as_slice::<u32>(NUM_COUNTERS);
-                sb_changed_count = cnts_ref[CNT_SB_CHANGED] as usize;
+                if refine_slice {
+                    let marked =
+                        self.counters_buf.as_slice::<u32>(NUM_COUNTERS)[CNT_SB_NON_EXACT] as usize;
+                    let budget = self.refine_max_wake_sbs as usize;
+                    let start = self.refine_wake_cursor;
+                    self.refine_wake_cursor = 0;
+                    self.refine_sweep_open = false;
+                    if marked > 0 {
+                        let decs = self.sb32_dec.as_mut_slice::<GpuSb32Dec>(total_sbs);
+                        let wl = self.wl_sb32_changed.as_mut_slice::<u32>(total_sbs);
+                        let mut woken = 0usize;
+                        for (idx, dec) in decs.iter_mut().enumerate() {
+                            if dec.flags != 2 {
+                                continue;
+                            }
+                            if idx >= start && woken < budget {
+                                dec.kind = SB32_UNDECIDED;
+                                dec.flags = SB32_FLAG_REFINING;
+                                dec.solid_sse = 1e30;
+                                wl[sb_changed_count] = idx as u32;
+                                sb_changed_count += 1;
+                                woken += 1;
+                            } else {
+                                dec.flags = 0;
+                                if idx >= start && !self.refine_sweep_open {
+                                    self.refine_wake_cursor = idx;
+                                    self.refine_sweep_open = true;
+                                }
+                            }
+                        }
+                        self.counters_buf.as_mut_slice::<u32>(NUM_COUNTERS)[CNT_SB_CHANGED] =
+                            sb_changed_count as u32;
+                    }
+                } else {
+                    let cnts_ref = self.counters_buf.as_slice::<u32>(NUM_COUNTERS);
+                    sb_changed_count = cnts_ref[CNT_SB_CHANGED] as usize;
+                }
             }
             if !lossless && sb_changed_count > 0 {
                 self.last_sb_non_exact = self
@@ -2888,6 +2959,8 @@ impl MetalEncoderSession {
             sb_changed: sb_changed_count as u32,
             sb_total: total_sbs as u32,
             sb_non_exact: self.last_sb_non_exact,
+            refine_ran: (uniforms.enable_flags & EF_REFINE_PASS) != 0,
+            refine_sweep_open: self.refine_sweep_open,
             timing: MetalEncodeTiming {
                 upload_s,
                 gpu_wall_s,
@@ -5783,6 +5856,113 @@ mod tests {
             .encode_bgra_strided_borrow(&f1, w * 4, w, h, false)
             .unwrap();
         assert_eq!(info_after.sb_changed, 0);
+    }
+
+    /// A refine beside real changes: more of the frame changes than a whole refine rides on, and
+    /// slices still work down the screen to every block, keep the changing part, and stop.
+    #[test]
+    fn metal_encoder_refine_slices_beside_changes_bit_exact() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        for &(w, h) in &[(256usize, 192usize), (258, 194)] {
+            let mut enc = MetalEncoderSession::new_sized(
+                EncoderConfig {
+                    q: 46,
+                    ..Default::default()
+                },
+                w,
+                h,
+            )
+            .unwrap();
+            let mut cpu_dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+            let mut gpu_dec = MetalDecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+            let moving_w = 64;
+            // The left 64 pixels keep changing over a still picture.
+            let base = make_synthetic_desktop_bgra(w, h, 3);
+            let frame = |n: usize| {
+                let mut f = base.clone();
+                for y in 0..h {
+                    for x in 0..moving_w {
+                        let v = ((x + n * 7) * 3 + y * 2) as u8;
+                        f[(y * w + x) * 4..][..3].copy_from_slice(&[v, v ^ 0x35, 255 - v]);
+                    }
+                }
+                f
+            };
+            // Squared error of the changing part and of the rest.
+            let sse = |got: &[u8], want: &[u8]| {
+                let mut out = [0u64; 2];
+                for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+                    if i & 3 != 3 {
+                        let d = i64::from(a) - i64::from(b);
+                        out[usize::from((i / 4) % w >= moving_w)] += (d * d) as u64;
+                    }
+                }
+                out
+            };
+            let mut show = |bytes: &[u8]| {
+                let cpu = cpu_dec.decode_frame(bytes).unwrap();
+                assert_eq!(cpu, gpu_dec.decode_frame(bytes).unwrap());
+                cpu.to_bgra()
+            };
+            let first = make_synthetic_desktop_bgra(w, h, 0);
+            show(&enc.encode_bgra(&first, w, h, true).unwrap().bytes);
+            let before = sse(
+                &show(&enc.encode_bgra(&frame(0), w, h, false).unwrap().bytes),
+                &frame(0),
+            );
+            enc.set_q(20);
+
+            // A whole refine leaves a frame with this much change alone, and says so.
+            enc.set_refine_wake_budget(0, false);
+            enc.set_refine_next_inter(true);
+            let (bytes, info) = enc
+                .encode_bgra_strided_borrow(&frame(1), w * 4, w, h, false)
+                .unwrap();
+            assert!(!info.refine_ran);
+            let changing = info.sb_changed;
+            let untouched = sse(&show(bytes), &frame(1));
+            // (the post-filter reaches a little past the changing part)
+            assert!(untouched[1].abs_diff(before[1]) * 100 < before[1]);
+
+            let mut left = untouched[1];
+            let mut slices = 0;
+            loop {
+                let f = frame(2 + slices);
+                enc.set_refine_wake_budget(4, slices == 0);
+                enc.set_refine_next_inter(true);
+                let (bytes, info) = enc
+                    .encode_bgra_strided_borrow(&f, w * 4, w, h, false)
+                    .unwrap();
+                assert!(info.refine_ran);
+                assert!(
+                    info.sb_changed <= changing + 4,
+                    "{} blocks",
+                    info.sb_changed
+                );
+                let now = sse(&show(bytes), &f);
+                assert!(
+                    now[1] <= left + left / 100,
+                    "slice {slices}: {} after {left}",
+                    now[1]
+                );
+                assert!(
+                    now[0] <= untouched[0] * 3 / 2,
+                    "the changing part: {} against {}",
+                    now[0],
+                    untouched[0]
+                );
+                left = now[1];
+                slices += 1;
+                if !info.refine_sweep_open {
+                    break;
+                }
+                assert!(slices < 40, "the sweep never ends");
+            }
+            assert!(slices > 2, "{slices} slices");
+            assert!(left * 2 < before[1], "{left} left of {}", before[1]);
+        }
     }
 
     #[test]

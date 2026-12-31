@@ -119,6 +119,7 @@ constant uint EF_HIGH_CHURN_FAST       = 1u << 16;
 constant uint EF_EFFORT_FAST           = 1u << 17;
 constant uint EF_EFFORT_FASTEST        = 1u << 18;
 constant uint EF_LOSSLESS              = 1u << 19;
+constant uint EF_REFINE_SLICE          = 1u << 20;
 
 // Single-SIMD (32) threadgroup size for MB16 Pass 2B & Pass 3A (matches `MB16_TG` in `metal_encoder.rs`).
 constant uint MB16_TG = 32u;
@@ -275,6 +276,15 @@ struct GpuSb32Dec {
     int   off_co;
     int   off_cg;
 };
+
+constant uchar SB32_FLAG_REFINING = 3u;
+
+// Whether a refine pass is re-coding this block. In a refine slice only the blocks it woke are
+// (`SB32_FLAG_REFINING`); the frame's other blocks changed, and keep every match and skip.
+static inline bool sb32_is_refining(GpuSb32Dec d, constant EncodeUniforms& u) {
+    if ((u.enable_flags & EF_REFINE_PASS) == 0u) return false;
+    return (u.enable_flags & EF_REFINE_SLICE) == 0u || d.flags == SB32_FLAG_REFINING;
+}
 
 struct GpuMb16Dec {
     uchar kind;
@@ -7272,7 +7282,7 @@ kernel void k_enc_sb32_prescreen_and_init(
     // Check exact integer global_mvs against `src_bgr_dpb[ridx]` with 2-row register pre-check (0 barriers, 0 cur_bgr re-reads!)
     device const uint* cur_bgr = src_bgr_ro(src_bgr_dpb, u.cur_src_idx, u);
     bool full_32 = (x0 + 32u <= u.width) && (y0 + 32u <= u.height);
-    uint eff_gmvs = ((u.enable_flags & EF_REFINE_PASS) == 0u) ? u.num_gmvs : 0u;
+    uint eff_gmvs = sb32_is_refining(d, u) ? 0u : u.num_gmvs;
     uint cur_r0  = (full_32 && eff_gmvs > 0u) ? cur_bgr[y0 * u.width + x0 + tid] : 0u;
     uint cur_r16 = (full_32 && eff_gmvs > 0u) ? cur_bgr[(y0 + 16u) * u.width + x0 + tid] : 0u;
     bool decided = false; // The loop's one exit: see "Loop exits" at the top of this file.
@@ -8502,7 +8512,7 @@ kernel void k_enc_sb32_intra(
         }
         if (simd_any(any_ibc != 0u)) eligible = false;
     }
-    if (eligible && u.is_key == 0u && (u.enable_flags & EF_REFINE_PASS) == 0u) {
+    if (eligible && u.is_key == 0u && !sb32_is_refining(sb32_dec[sb_idx], u)) {
         device const uint* cur_bgr = src_bgr_ro(src_bgr_dpb, u.cur_src_idx, u);
         device const uint* prev0_bgr = src_bgr_ro(src_bgr_dpb, u.prev0_src_idx, u);
         device const uint* gold_bgr  = src_bgr_ro(src_bgr_dpb, u.golden_src_idx, u);
@@ -11638,6 +11648,14 @@ kernel void k_enc_wake_refine_sbs(
             uint idx = (y0 + r) * u.width + (x0 + c);
             dst_bgr[idx] = prev0_bgr[idx];
         }
+    }
+    if ((u.enable_flags & EF_REFINE_SLICE) != 0u) {
+        // The CPU wakes this frame's share of the marked blocks (`refine_wake_cursor`).
+        if (tid == 0u) {
+            sb32_dec[tgid].flags = 2u;
+            atomic_fetch_add_explicit(&counters[CNT_SB_NON_EXACT], 1u, memory_order_relaxed);
+        }
+        return;
     }
     if (tid == 0u) {
         GpuSb32Dec d = sb32_dec[tgid];

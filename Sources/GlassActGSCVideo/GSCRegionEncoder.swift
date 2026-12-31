@@ -438,6 +438,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private var lastKeyWasClamped420 = false
     private var lastKeyQ = 0
     private var suppressRefineForStream = false
+    private var busyRefine = GSCBusyRefine()
+    /// When the last whole-screen refine was submitted: older frames delivered after it owe nothing.
+    private var lastFullRefineUS: UInt64 = 0
     private var armedLosslessWakeSB32: Int?
     private var latestSubmittedFrameID: UInt64 = 0
     private let pendingPostMotionRefine = Atomic<Bool>(false)
@@ -557,6 +560,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             lastKeyWasClamped420 = false
             lastKeyQ = 0
             suppressRefineForStream = false
+            busyRefine.reset()
+            lastFullRefineUS = 0
             armedLosslessWakeSB32 = nil
             latestSubmittedFrameID = 0
             syncEffortAtomicsLocked()
@@ -673,6 +678,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             let qChosen: Int
             let hadChangedMap: Bool
             let isRefinePass: Bool
+            let refineSliceSB32: Int
+            var refineSliceRestarts = false
             let isLosslessSettlePass: Bool
             let losslessWakeBudget: UInt32
             let bypassedRateControl: Bool
@@ -683,6 +690,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     qChosen = 1
                     hadChangedMap = false
                     isRefinePass = false
+                    refineSliceSB32 = 0
                     isLosslessSettlePass = true
                     losslessWakeBudget = UInt32(clamping: max(0, wakeBudget))
                     bypassedRateControl = true
@@ -710,6 +718,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     }
                     hadChangedMap = hasMap
                     isRefinePass = false
+                    refineSliceSB32 = 0
                     isLosslessSettlePass = false
                     losslessWakeBudget = 0
                     bypassedRateControl = true
@@ -737,7 +746,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     isLosslessSettlePass = false
                     losslessWakeBudget = 0
                     bypassedRateControl = false
-                    (qChosen, hadChangedMap, isRefinePass, rateFlags, encodedTier) = self.rateLock.withLock {
+                    (qChosen, hadChangedMap, isRefinePass, refineSliceSB32, rateFlags, encodedTier) = self.rateLock.withLock {
                         self.decideFrameLocked(
                             forceKey: forceKey,
                             codedFromMap: codedFromMap,
@@ -752,6 +761,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                             oneShotMaxKeyBits: oneShotMaxKeyBits
                         )
                     }
+                    refineSliceRestarts = self.rateLock.withLock { self.busyRefine.sliceRestarts }
                 }
             } else {
                 ctx.releaseSlot(slotLease, valid: false)
@@ -760,7 +770,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
             ggsc_metal_encoder_set_q(enc, UInt8(clamping: qChosen))
             ggsc_metal_encoder_set_rate_flags(enc, rateFlags)
-            ggsc_metal_encoder_set_refine_pass(enc, isRefinePass ? 1 : 0)
+            ggsc_metal_encoder_set_refine_pass(enc, isRefinePass || refineSliceSB32 > 0 ? 1 : 0)
+            ggsc_metal_encoder_set_refine_wake_budget(enc, UInt32(clamping: refineSliceSB32), refineSliceRestarts ? 1 : 0)
             ggsc_metal_encoder_set_lossless_wake_budget(enc, losslessWakeBudget)
 
             let ransSlot = ctx.nextRansSlot
@@ -821,7 +832,17 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 : 1.0
             if let self, !isKey, !isLosslessSettlePass {
                 self.rateLock.withLock {
-                    if !hadChangedMap && !isRefinePass && sbTotal64 > 0 {
+                    if isRefinePass, !isKey, prepInfo.refine_state & UInt16(GGSC_REFINE_RAN) == 0 {
+                        // More had changed than the map said, so the encoder left the refine out.
+                        self.refineLeftOutLocked(coded64: sbTotal64, timeUS: timeUS)
+                    }
+                    if refineSliceSB32 > 0 {
+                        self.busyRefine.sliceEncoded(sweepOpen: prepInfo.refine_state & UInt16(GGSC_REFINE_SWEEP_OPEN) != 0, timeUS: timeUS)
+                        if !self.busyRefine.followsRefine, self.unrefinedMotionCoded64 == 0 {
+                            self.pendingPostMotionRefine.store(false, ordering: .relaxed)
+                        }
+                    }
+                    if !hadChangedMap && !isRefinePass && refineSliceSB32 == 0 && sbTotal64 > 0 {
                         let deltaFrac = Double(actualCoded64 - self.lastEstimatedCoded64) / Double(sbTotal64)
                         self.motionChurnScreens = max(0, self.motionChurnScreens + deltaFrac)
                     }
@@ -833,6 +854,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             // frames finish rANS and deliver in strict FIFO bitstream order while Frame N+1's
             // GPU+tokenize overlaps immediately upon `encoderLock.unlock()`.
             let prepSnapshot = prepInfo
+            let isRefineSlice = refineSliceSB32 > 0
             handedToRans = true
             ransQueue.async { [weak self] in
                 defer { ctx.finishWorkItem() }
@@ -889,10 +911,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
 
                 let (config, effortSnapshot): ([UInt8]?, (GSCAdaptiveEffortPolicy, Int)?) = self.rateLock.withLock {
                     var snap: (GSCAdaptiveEffortPolicy, Int)?
-                    if !isKey && !isRefinePass && !isLosslessSettlePass {
+                    if !isKey && !isRefinePass && !isRefineSlice && !isLosslessSettlePass {
                         self.observeBacklogLocked(milliseconds: overlappedInterWorkMS, now: nowSeconds)
                     }
-                    if self.adaptsEffort && self.fixedEffortTier == nil && !isRefinePass && !isLosslessSettlePass {
+                    if self.adaptsEffort && self.fixedEffortTier == nil && !isRefinePass && !isRefineSlice && !isLosslessSettlePass {
                         if isKey {
                             self.effortPolicy.observeKey(
                                 milliseconds: totalEncodeSeconds * 1000.0,
@@ -917,22 +939,26 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     }
                     if !bypassedRateControl {
                         self.rate.wrote(bytes: outLen, actualCoded: hadChangedMap ? nil : actualCoded64)
-                        self.updatePostMotionRefineLocked(
-                            isKey: isKey,
-                            isRefinePass: isRefinePass,
-                            postTier: postTier,
-                            qChosen: qChosen,
-                            rateFlags: rateFlags,
-                            actualCoded64: actualCoded64,
-                            sbTotal64: sbTotal64,
-                            settleCap64: settleCap64,
-                            timeUS: timeUS
-                        )
+                        // (a slice's frame has its moving part at a refine's quantizer too)
+                        if !isRefineSlice {
+                            self.updatePostMotionRefineLocked(
+                                isKey: isKey,
+                                isRefinePass: isRefinePass && prepSnapshot.refine_state & UInt16(GGSC_REFINE_RAN) != 0,
+                                postTier: postTier,
+                                qChosen: qChosen,
+                                rateFlags: rateFlags,
+                                actualCoded64: actualCoded64,
+                                sbTotal64: sbTotal64,
+                                settleCap64: settleCap64,
+                                timeUS: timeUS
+                            )
+                        }
                     } else if isLosslessSettlePass && prepSnapshot.sb_non_exact == 0 {
                         self.unrefinedMotionCoded64 = 0
                         self.unrefinedForChromaOnly = false
                         self.lastHighQ = 0
                         self.lastKeyWasClamped420 = false
+                        self.busyRefine.reset()
                         self.pendingPostMotionRefine.store(false, ordering: .relaxed)
                     }
                     if self.supportsInStreamLosslessSettle {
@@ -1157,7 +1183,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         timeUS: UInt64,
         complexity: Double? = nil,
         wroteBytes: Int? = nil
-    ) -> (q: Int, isRefinePass: Bool, rateFlags: UInt32, encodedTier: Int, aimedBps: Int) {
+    ) -> (q: Int, isRefinePass: Bool, refineSliceSB32: Int, rateFlags: UInt32, encodedTier: Int, aimedBps: Int) {
         self.width = width
         self.height = height
         sbCols = (width + 63) / 64
@@ -1168,7 +1194,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let sharpLocked = preferSharpness || maxFrameQP < VTHEVCRegionEncoder.defaultMaxFrameQP
         let settleCap64 = max(1, sbCount / 24)
         return rateLock.withLock {
-            let (q, hasMap, refine, flags, tier) = decideFrameLocked(
+            let (q, hasMap, refine, slice, flags, tier) = decideFrameLocked(
                 forceKey: forceKey,
                 codedFromMap: coded64,
                 sbTotal64: sbCount,
@@ -1185,19 +1211,21 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             if let wroteBytes {
                 let actual = coded64 ?? lastEstimatedCoded64
                 rate.wrote(bytes: wroteBytes, actualCoded: hasMap ? nil : actual)
-                updatePostMotionRefineLocked(
-                    isKey: forceKey,
-                    isRefinePass: refine,
-                    postTier: tier,
-                    qChosen: q,
-                    rateFlags: flags,
-                    actualCoded64: actual,
-                    sbTotal64: sbCount,
-                    settleCap64: settleCap64,
-                    timeUS: timeUS
-                )
+                if slice == 0 {
+                    updatePostMotionRefineLocked(
+                        isKey: forceKey,
+                        isRefinePass: refine,
+                        postTier: tier,
+                        qChosen: q,
+                        rateFlags: flags,
+                        actualCoded64: actual,
+                        sbTotal64: sbCount,
+                        settleCap64: settleCap64,
+                        timeUS: timeUS
+                    )
+                }
             }
-            return (q, refine, flags, tier, aimed)
+            return (q, refine, slice, flags, tier, aimed)
         }
     }
 
@@ -1257,6 +1285,15 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         }
     }
 
+    private func refineLeftOutLocked(coded64: Int, timeUS: UInt64) {
+        unrefinedMotionCoded64 = coded64
+        lastHighQ = max(lastHighQ, Self.postMotionRefine444MaxQ)
+        lastHighQTimeUS = timeUS
+        lastFullRefineUS = 0
+        busyRefine.reset()
+        pendingPostMotionRefine.store(true, ordering: .relaxed)
+    }
+
     private func updatePostMotionRefineLocked(
         isKey: Bool,
         isRefinePass: Bool,
@@ -1269,6 +1306,8 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         timeUS: UInt64
     ) {
         let wasClamped420 = (rateFlags & UInt32(GGSC_RATE_FLAG_CLAMP_CHROMA_420)) != 0
+        // (decided before the last whole-screen refine and delivered after it, which covers it)
+        if !isKey && !isRefinePass && lastFullRefineUS != 0 && timeUS <= lastFullRefineUS { return }
         let effortForced420 = wasClamped420 && qChosen < 36
         let linkCapBps = rate.linkBitsPerSecond ?? Int.max
         let wantsChroma444Refine = effortForced420 && linkCapBps >= Self.chroma420CapBps
@@ -1281,7 +1320,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             unrefinedForChromaOnly = false
             lastHighQ = 0
             if isRefinePass { lastKeyWasClamped420 = false }
-            pendingPostMotionRefine.store(false, ordering: .relaxed)
+            pendingPostMotionRefine.store(isRefinePass && !suppressRefineForStream && busyRefine.followsRefine, ordering: .relaxed)
         } else if isKey {
             if wantsChroma444Refine {
                 unrefinedMotionCoded64 = sbTotal64
@@ -1325,7 +1364,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         refreshingSync: Bool,
         oneShotKeyCeiling: Int?,
         oneShotMaxKeyBits: Double?
-    ) -> (q: Int, hasMap: Bool, isRefinePass: Bool, rateFlags: UInt32, encodedTier: Int) {
+    ) -> (q: Int, hasMap: Bool, isRefinePass: Bool, refineSliceSB32: Int, rateFlags: UInt32, encodedTier: Int) {
         let activeTier = activeTierLocked()
         if !GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: activeTier) && unrefinedMotionCoded64 > 0 {
             unrefinedMotionCoded64 = 0
@@ -1335,6 +1374,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let coded64: Int
         let hasMap: Bool
         var refine = false
+        var sliceSB32 = 0
         var minQOverride: Int?
         var maxQOverride: Int?
         if forceKey {
@@ -1342,6 +1382,12 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             hasMap = true
         } else if let c = codedFromMap {
             let linkCapNow = rate.linkBitsPerSecond ?? Int.max
+            if c <= settleCap64, busyRefine.followsRefine, unrefinedMotionCoded64 == 0, linkCapNow >= Self.chroma420CapBps {
+                // The last refine was held coarse by a link that has since proved faster: do it again whole.
+                unrefinedMotionCoded64 = sbTotal64
+                unrefinedForChromaOnly = false
+                lastHighQ = Self.postMotionRefine444MaxQ + Self.postMotionRefineStepDownQ
+            }
             let minRefineCap = unrefinedForChromaOnly ? Self.chroma420CapBps : Self.provenThinCapBps
             if !suppressRefineForStream,
                GSCAdaptiveEffortPolicy.allowsPostMotionRefine(forTier: activeTier),
@@ -1359,7 +1405,40 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                     maxQOverride = steppedDownQ
                 }
                 pendingPostMotionRefine.store(false, ordering: .relaxed)
+                // Used up now, not when it is delivered: the next frame may be decided before that.
+                unrefinedMotionCoded64 = 0
+                lastFullRefineUS = timeUS
+            } else if !suppressRefineForStream,
+                      linkCapNow >= (c <= settleCap64 ? Self.provenThinCapBps : Self.chroma420CapBps),
+                      c > settleCap64 || unrefinedMotionCoded64 == 0,
+                      GSCBusyRefine.sliceSB32(tier: activeTier, still: c == 0, linkBps: rate.linkBitsPerSecond) > 0,
+                      busyRefine.isDue(coded64: c, total64: sbTotal64, timeUS: timeUS) {
+                let blocks = GSCBusyRefine.sliceSB32(tier: activeTier, still: c == 0, linkBps: rate.linkBitsPerSecond)
+                let withSlice = min(sbTotal64, c + (blocks + 3) / 4)
+                var trial = rate
+                trial.bitsPerSecond = steadyAimedBitrate
+                let trialQ = trial.decide(key: false, coded: withSlice, timeUS: timeUS)
+                if busyRefine.takesSlice(
+                    atQ: trialQ,
+                    inDebt: trial.debtBits * Double(GSCBusyRefine.debtShare)
+                        > Double(trial.bitsPerSecond) * Double(trial.bufferUS) / 1e6,
+                    still: c == 0,
+                    timeUS: timeUS
+                ) {
+                    sliceSB32 = blocks
+                    coded64 = withSlice
+                    hasMap = false
+                    maxQOverride = busyRefine.sliceMaxQ
+                    busyRefine.sliceChosen(timeUS: timeUS)
+                } else {
+                    coded64 = c
+                    hasMap = true
+                }
             } else {
+                if c == 0, unrefinedMotionCoded64 == 0 {
+                    // Asked for a refine that isn't possible now: don't ask for empty frames again.
+                    pendingPostMotionRefine.store(false, ordering: .relaxed)
+                }
                 coded64 = c
                 hasMap = true
             }
@@ -1403,7 +1482,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         let highHeadroom = activeTier == 0
             && !bucketPressured
             && (liveCap == nil || liveCap! >= Self.highHeadroomMotionCapBps)
-        if !forceKey && !refine && minQ == nil {
+        if !forceKey && !refine && sliceSB32 == 0 && minQ == nil {
             let balMinQ = highHeadroom ? Self.highHeadroomContinuousMotionMinQ : Self.continuousMotionMinQ
             let sharpMinQ = highHeadroom ? Self.sharpHighHeadroomContinuousMotionMinQ : Self.sharpContinuousMotionMinQ
             if fullFrameJump {
@@ -1433,7 +1512,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                 }
             }
             if let kb = oneShotMaxKeyBits { rate.maxKeyTargetBits = kb }
-        } else if !refine && quantizerCeiling == nil && !smoothMotion {
+        } else if !refine && sliceSB32 == 0 && quantizerCeiling == nil && !smoothMotion {
             let highChurn = motionChurnScreens >= Self.highChurnMotionThreshold && changedFrac >= 0.50
             if !sharpLocked {
                 if let cap = liveCap, cap < Self.chroma420CapBps {
@@ -1459,6 +1538,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             refresh: taperRefresh
         )
         rate.maxQ = savedMaxQ
+        if refine {
+            busyRefine.noteFullRefine(q: q, total64: sbTotal64, timeUS: timeUS)
+        } else if sliceSB32 == 0 {
+            busyRefine.noteFrame(q: q, coded64: coded64, total64: sbTotal64, timeUS: timeUS)
+        }
         if forceKey {
             rate.maxKeyTargetBits = nil
         }
@@ -1482,11 +1566,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         flags |= GSCAdaptiveEffortPolicy.rateFlags(
             forTier: activeTier,
             isKey: forceKey,
-            isRefinePass: refine,
+            isRefinePass: refine || sliceSB32 > 0,
             hasChangedMap: hasMap,
             changedShare: changedFrac
         )
-        return (q, hasMap, refine, flags, activeTier)
+        return (q, hasMap, refine, sliceSB32, flags, activeTier)
     }
 
     private func applyRate() {

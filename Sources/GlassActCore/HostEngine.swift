@@ -506,6 +506,8 @@ public final class HostEngine: @unchecked Sendable {
         var lastLargeMotionUS: UInt64 = 0
         var lastAnyChangeUS: UInt64 = 0
         var lastLosslessSettleSubmitUS: UInt64 = 0
+        /// The last frame sent only to refine a still screen.
+        var lastRefineSubmitUS: UInt64 = 0
         var lastLosslessSettleSB32Budget = 0
         var estimatedLosslessBytesPerSB32 = 640
         var overlayExact = false

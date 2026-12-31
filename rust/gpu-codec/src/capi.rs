@@ -53,7 +53,8 @@ unsafe fn copy_cstr_truncating(src: &str, dst: *mut c_char, dst_cap: usize) -> u
 pub struct GGSCEncodeInfo {
     pub is_key: u8,
     pub q_used: u8,
-    pub _pad: u16,
+    /// `GGSC_REFINE_*` bits.
+    pub refine_state: u16,
     pub sb_changed: u32,
     pub sb_total: u32,
     pub sb_non_exact: u32,
@@ -499,6 +500,35 @@ pub unsafe extern "C" fn ggsc_metal_encoder_set_lossless_wake_budget(
     }
 }
 
+/// Limits the next refine pass to `max_wake_sbs` `32x32` superblocks (`0` = wake all), as one step
+/// of a sweep that may share its frame with real changes (`GGSC_REFINE_SWEEP_OPEN`); `restart`
+/// begins a new sweep.
+///
+/// # Safety
+/// `enc` must be null or valid for exclusive access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ggsc_metal_encoder_set_refine_wake_budget(
+    enc: *mut GGSCMetalEncoder,
+    max_wake_sbs: u32,
+    restart: c_int,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        if !enc.is_null() {
+            // SAFETY: caller guarantees exclusive access.
+            unsafe {
+                (*enc)
+                    .inner
+                    .set_refine_wake_budget(max_wake_sbs, restart != 0)
+            };
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (enc, max_wake_sbs, restart);
+    }
+}
+
 /// Encodes an 8-bit strided `BGRA8` frame (`src_row_bytes >= width * 4`) on the Metal GPU.
 /// On success, returns `1` and sets `*out_ptr` / `*out_len` to the session's reusable bitstream
 /// buffer (valid until the next call on `enc`). Returns `0` on error.
@@ -556,7 +586,8 @@ pub unsafe extern "C" fn ggsc_metal_encoder_encode_bgra(
                 *out_info = GGSCEncodeInfo {
                     is_key: u8::from(info.is_key),
                     q_used: info.q_used,
-                    _pad: 0,
+                    refine_state: u16::from(info.refine_sweep_open)
+                        | u16::from(info.refine_ran) << 1,
                     sb_changed: info.sb_changed,
                     sb_total: info.sb_total,
                     sb_non_exact: info.sb_non_exact,
@@ -690,7 +721,8 @@ pub unsafe extern "C" fn ggsc_metal_encoder_prepare_frame(
                 *out_info = GGSCEncodeInfo {
                     is_key: u8::from(info.is_key),
                     q_used: info.q_used,
-                    _pad: 0,
+                    refine_state: u16::from(info.refine_sweep_open)
+                        | u16::from(info.refine_ran) << 1,
                     sb_changed: info.sb_changed,
                     sb_total: info.sb_total,
                     sb_non_exact: info.sb_non_exact,
