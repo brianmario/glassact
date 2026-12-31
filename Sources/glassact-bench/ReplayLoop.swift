@@ -1228,6 +1228,7 @@ final class BenchPipelinedEncoder: VideoRegionEncoder {
     var isComputeOverloaded: Bool { inner.isComputeOverloaded }
     var recentFrameUS: Int { inner.recentFrameUS }
     var needsPostMotionRefine: Bool { inner.needsPostMotionRefine }
+    var refinesSoonAfterMotion: Bool { inner.refinesSoonAfterMotion }
     var supportsInStreamLosslessSettle: Bool { inner.supportsInStreamLosslessSettle }
     var needsLosslessSettle: Bool { inner.needsLosslessSettle }
     var remainingInexactSuperblocks32: Int { inner.remainingInexactSuperblocks32 }

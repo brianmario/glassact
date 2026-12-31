@@ -550,6 +550,38 @@ faint slanted strokes was still there until the refine pass, and the wallpaper s
 
 Not measured on an M1 or an M5 Ultra, or in a live session.
 
+### Short animations stay sharp in `GSC4` on links with room (2026-12-31)
+
+Show Desktop, half a second of wide motion, was coded at what continuous motion may cost, however much
+the link had to spare. The first 600 ms of wide motion after a rest may now spend up to 3× that, and the
+cleanup after it can start at 80 ms instead of 180 (`GSCMotionBurst`, DESIGN §4.6).
+
+Apple M4 Pro, `replay --mode loop --video gsc4 --capture-hz 120 --link-buffer-ms 100 --latency 2-5
+--repeat 3 --settle-s 8`, three runs each, without and with this change. The clip is windows sliding off a
+2880×1600 desktop for 0.47 s, then a long rest (local, not in the repo). Quantizers are over the second and
+third animation of each run. Load 4–5; both sides include the line repaint in the entry above.
+
+| link | mean q | worst q | video bytes, whole run | glass-to-glass p95 |
+|---|---|---|---|---|
+| 25 Mbit/s | 22–24 → 23 | 38–46 → 39–45 | 7.47–7.48 → 7.46–7.48 MB | 91–92 → 91–93 ms |
+| 40 Mbit/s | 20–24 → 18–19 | 38–42 → 21–29 | 6.56–6.58 → 7.18–7.30 MB | 90–91 → 96–98 ms |
+| 60 Mbit/s | 26–27 → 18 | 42–43 → 21 | 8.72–8.73 → 8.65–8.66 MB | 70–71 → 73–74 ms |
+| 100 Mbit/s | 26–27 → 18 | 42–43 → 21 | 8.72–8.73 → 8.46–8.66 MB | 44–45 → 46 ms |
+
+A sharper animation leaves less to clean up, which pays for the extra at 60 and 100 Mbit/s; at 40 the run costs
+0.6 to 0.7 MB more. The extra data never switched on in full-screen video (`glassact-1793736335` at 25, 60 and 200 Mbit/s,
+`glassact-1795125212` at 25, 60, 100 and 200, 200 frames, Tier 0) or in window scrolling (`glassact-1786116475` at 60
+and 200): same bytes, same PSNR, apart from timing noise in the second at 60 Mbit/s that shows without the change
+too. Scrolling images (`glassact-1794284419`) at 60 Mbit/s: 8.21 → 8.50 MB, 46.4 → 47.6 dB, same p95. Not used at
+12, 16, 20 or 25 Mbit/s on the desktop clip.
+
+The first animation after a video stream starts isn't helped: the start-up ramp from 3 Mbit/s is still below the
+20 Mbit/s threshold then.
+
+**Only where the link estimate is 20 Mbit/s or more.** Without that limit the third animation got worse on
+slower links: at 25 Mbit/s the early cleanup left the estimate at 12 instead of 18–24 Mbit/s (mean q
+23 → 29), and at 12–16 the extra data alone did the same.
+
 ### `GSC4`'s fastest effort keeps text at coarse steps (2026-12-31)
 
 Effort 2, for GPUs that fall behind, quantized with a wider dead zone than the other tiers and, from

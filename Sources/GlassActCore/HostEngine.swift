@@ -748,6 +748,8 @@ public final class HostEngine: @unchecked Sendable {
     /// Minimum pause after large high-`Q` `GSC4` motion before emitting one compact
     /// inter settle-refinement frame (`k_enc_wake_refine_sbs`, §4.6).
     public static let gscSettleRefineUS: UInt64 = 180_000
+    /// The same after a brief animation on a link with room to spare (`refinesSoonAfterMotion`).
+    public static let gscBriefMotionRefineUS: UInt64 = 80_000
     /// Quiet period (`700 ms`, after `+180 ms` perceptual refine) before a persistent `GSC4`
     /// stream begins progressive `q = 1` bit-exact lossless inter settle slices (§4.6).
     public static let gscLosslessSettleQuietUS: UInt64 = 700_000

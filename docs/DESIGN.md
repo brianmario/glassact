@@ -1268,7 +1268,13 @@ first negotiated codec whose encoder starts; START carries its id.
   `32×32` blocks, fewer below `30 Mbit/s`, at least `50 ms` apart and only once rate
   control has paid for the last, so the moving part keeps its quantizer. One pass down
   the screen, `ggsc_metal_encoder_set_refine_wake_budget`, whose cursor the encoder
-  keeps; only the blocks a slice wakes lose their exact-match skips), runs bit-exact in-loop deblock/dering postfiltering on GPU
+  keeps; only the blocks a slice wakes lose their exact-match skips). Motion's bitrate
+  aim is what continuous motion may cost, which left short animations (Show Desktop)
+  coarse on links with room to spare: `GSCMotionBurst` lets the first `600 ms` of wide
+  motion (over 1/8 of the screen) after a `500 ms` rest spend up to `3×` the aim, within
+  60 % of the link, and lets the settle pass start `80 ms` after such an animation. Only
+  at Tier 0, without Smooth Motion, and with a link estimate of `≥ 20 Mbit/s` (or
+  none): below that the extra data queues and lowers the estimate. The encoder also runs bit-exact in-loop deblock/dering postfiltering on GPU
   (`allow_filter`-gated off sharp UI), wraps its 3-slot page-aligned input ring
   directly as external zero-copy `MTLBuffer`s (`GGSCExternalBuffer`,
   `ggsc_metal_encoder_encode_ext`) with a lazy `4 KiB` internal `bgra_in`
