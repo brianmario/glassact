@@ -107,6 +107,8 @@ public protocol VideoRegionEncoder: AnyObject {
     /// DPB and wants one low-`Q` inter settle frame once motion pauses (`GSCRegionEncoder`, §4.6).
     /// Default false.
     var needsPostMotionRefine: Bool { get }
+    /// The motion was a brief animation: its refine needn't wait as long (`gscBriefMotionRefineUS`).
+    var refinesSoonAfterMotion: Bool { get }
     /// True when the encoder can converge its live reference DPB to bit-exact lossless (`q = 1`)
     /// in-stream across quiescence without dissolving the video region (`GSCRegionEncoder` with
     /// `fixedQ == nil || fixedQ == 1`, §4.6). Default false.
@@ -160,6 +162,7 @@ public extension VideoRegionEncoder {
     var isComputeOverloaded: Bool { false }
     var recentFrameUS: Int { 0 }
     var needsPostMotionRefine: Bool { false }
+    var refinesSoonAfterMotion: Bool { false }
     var supportsInStreamLosslessSettle: Bool { false }
     var needsLosslessSettle: Bool { false }
     var remainingInexactSuperblocks32: Int { 0 }

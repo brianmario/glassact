@@ -1451,7 +1451,8 @@ extension HostEngine {
               let enc = regionSlots[s].encoder,
               enc.needsPostMotionRefine,
               regionSlots[s].lastLargeMotionUS != 0,
-              Self.elapsedUS(nowUS, since: regionSlots[s].lastLargeMotionUS) >= Self.gscSettleRefineUS,
+              Self.elapsedUS(nowUS, since: regionSlots[s].lastLargeMotionUS)
+                >= (enc.refinesSoonAfterMotion ? Self.gscBriefMotionRefineUS : Self.gscSettleRefineUS),
               // (a coarse refine asks for another: leave the link time to take the first)
               regionSlots[s].lastRefineSubmitUS == 0
                 || Self.elapsedUS(nowUS, since: regionSlots[s].lastRefineSubmitUS) >= Self.gscSettleRefineUS else {

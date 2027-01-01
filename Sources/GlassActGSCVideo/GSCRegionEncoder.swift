@@ -208,6 +208,9 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     public var adaptiveEffortTier: Int { cachedEffortTier.load(ordering: .relaxed) }
     public var isComputeOverloaded: Bool { cachedComputeOverloaded.load(ordering: .relaxed) }
     public var recentFrameUS: Int { cachedFrameUS.load(ordering: .relaxed) }
+    public var refinesSoonAfterMotion: Bool {
+        cachedRefineDelayUS.load(ordering: .relaxed) < Self.postMotionRefineDelayUS
+    }
     public var needsPostMotionRefine: Bool { pendingPostMotionRefine.load(ordering: .relaxed) }
     public var supportsInStreamLosslessSettle: Bool {
         !colorMode.is10Bit && (fixedQ == nil || fixedQ == 1)
@@ -439,6 +442,10 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
     private var lastKeyQ = 0
     private var suppressRefineForStream = false
     private var busyRefine = GSCBusyRefine()
+    private var burst = GSCMotionBurst()
+    /// The last motion frame's tier and settings leave room for a burst.
+    private var burstAllowed = false
+    private let cachedRefineDelayUS = Atomic<UInt64>(GSCRegionEncoder.postMotionRefineDelayUS)
     /// When the last whole-screen refine was submitted: older frames delivered after it owe nothing.
     private var lastFullRefineUS: UInt64 = 0
     private var armedLosslessWakeSB32: Int?
@@ -561,6 +568,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
             lastKeyQ = 0
             suppressRefineForStream = false
             busyRefine.reset()
+            burst.reset()
             lastFullRefineUS = 0
             armedLosslessWakeSB32 = nil
             latestSubmittedFrameID = 0
@@ -1229,6 +1237,11 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         }
     }
 
+    private func refineDelayLocked() -> UInt64 {
+        burstAllowed && burst.refinesSoon(linkBps: rate.linkBitsPerSecond)
+            ? GSCMotionBurst.refineDelayUS : Self.postMotionRefineDelayUS
+    }
+
     private func activeTierLocked() -> Int {
         if let fixed = fixedEffortTier {
             return min(2, max(0, fixed))
@@ -1394,7 +1407,7 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
                c <= settleCap64,
                unrefinedMotionCoded64 > 0,
                linkCapNow >= minRefineCap,
-               timeUS >= lastHighQTimeUS &+ Self.postMotionRefineDelayUS {
+               timeUS >= lastHighQTimeUS &+ refineDelayLocked() {
                 coded64 = max(c, min(sbTotal64, max(1, (unrefinedMotionCoded64 * 3 + 3) / 4)))
                 hasMap = false
                 refine = true
@@ -1475,6 +1488,15 @@ public final class GSCRegionEncoder: VideoRegionEncoder, @unchecked Sendable {
         rate.bitsPerSecond = (!forceKey && !refine && (inContinuousMotion || fullFrameJump || slowTierDenseMotion))
             ? motionAimedBitrate
             : steadyAimedBitrate
+        if !forceKey && !refine && sliceSB32 == 0 {
+            burst.noteFrame(coded64: coded64, total64: sbTotal64, timeUS: timeUS)
+            burstAllowed = activeTier == 0 && !smoothMotion && targetPercent == nil
+            if burstAllowed, burst.isOn(timeUS: timeUS), burst.isMoving(timeUS: timeUS),
+               let bits = GSCMotionBurst.bitrate(aim: motionAimedBitrate, linkBps: rate.linkBitsPerSecond) {
+                rate.bitsPerSecond = max(rate.bitsPerSecond, bits)
+            }
+            cachedRefineDelayUS.store(refineDelayLocked(), ordering: .relaxed)
+        }
 
         let liveCap = rate.linkBitsPerSecond
         let bucketCapBits = Double(max(1, rate.bitsPerSecond)) * Double(rate.bufferUS) / 1e6
