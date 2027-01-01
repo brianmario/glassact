@@ -504,6 +504,77 @@ Newest first. Entries keep the names and numbers of their day: a later
 entry may supersede an earlier one, and the decisions table above says
 which.
 
+### `GSC4` repaints the lines a moving window leaves behind (2026-12-31)
+
+At coarse steps a window sliding away left short sharp lines and bits of letters on the wallpaper. They look
+like a fault in a way HEVC's soft smears don't. `GSC4` drew no more of them than HEVC, but it kept them: once the
+window has passed, the background there no longer changes, so every later frame skipped it.
+
+Above `q` 39, a step between pixels that the reconstruction shows and the source doesn't now counts against a
+skip or a motion match, a smooth block refuses a match that carries them, and a smooth block left with them is
+coded once more in the next frame. No wire change; output at `q` 39 and finer is byte-identical.
+
+Share of the smooth 8×8 blocks that a window had covered shortly before and that show at least 4 false steps of 8
+levels or more, while the picture moves. Rate controlled, `replay --mode loop --video gsc4 --capture-hz 60 --latency
+2-5`, three runs each, windows sliding off a 2880×1600 desktop (37 frames, local, not in the repo):
+
+| Link | `GSC4` before | `GSC4` after | kept from the frame before, before → after | motion bytes |
+|---|---|---|---|---|
+| 12 Mbit/s | 0.92–0.98 % | **0.33–0.42 %** | 5,475–5,785 → 1,152–1,759 blocks | 279–282 → 279–281 KB |
+| 20 Mbit/s | 0.63–0.70 % | **0.24–0.26 %** | 3,966–4,234 → 835–1,151 blocks | 340–358 → 340–358 KB |
+| 40 Mbit/s | 0.02 % | 0.02 % | 30–44 → 19–47 blocks | 799–815 → 809–820 KB |
+
+At 12 Mbit/s HEVC shows 0.30 % and AV1 1.49 % (one run each). RGB PSNR over the clip at 12 Mbit/s: 39.71–39.85 →
+39.91–39.95 dB; no difference at 20 and 40.
+
+`gpu-codec-bench --metal --no-score --frames 24 --q 42`, 5K traces and the clip above, Apple M4 Pro, one run each
+(load 2–5; five runs of the versions before this one differed by up to 0.7 ms; two runs for the clip):
+
+| Trace | ms an inter frame | inter bytes |
+|---|---|---|
+| `glassact-1795125212` (60 fps video) | 16.0 → 16.6 | 1,242 → 1,262 KB |
+| `glassact-1793736335` (movie) | 27.8 → 28.8 | 2,306 → 2,297 KB |
+| Desktop clip | 7.5–7.6 → 7.8–7.9 | 157–158 → 158–166 KB |
+| 12 other traces | −0.3 to +0.4 | −0.1 to +1.9 KB |
+
+Rejected on the way:
+- Repainting in every frame until the lines are gone: 28 ms on the video trace, and more lines than once only.
+- The strict match check in detailed blocks too: 34 ms and 41 % more bytes on the video trace.
+- Repainting without counting false edges in the block's own choices: the cheap skip wins again and the line stays.
+- A more sensitive check (steps over 1 level past the source's, refusal at 1024): at 12 Mbit/s 0.33–0.38 →
+  0.26–0.27 % for the same bytes, but the movie takes 28.7 → 30.4 ms, and side by side the two look the same.
+- The checks at finer steps too (from step 32, 48 or 72): no clear change at 12 or 20 Mbit/s.
+
+By eye at 12 Mbit/s, contrast raised three times: the sharp lines are mostly gone. In one of two runs a patch of
+faint slanted strokes was still there until the refine pass, and the wallpaper stays blockier than HEVC's.
+
+Not measured on an M1 or an M5 Ultra, or in a live session.
+
+### `GSC4`'s fastest effort keeps text at coarse steps (2026-12-31)
+
+Effort 2, for GPUs that fall behind, quantized with a wider dead zone than the other tiers and, from
+q 42, kept only the lowest frequencies of a 32×32 block. Text on a shaded background went with the rest:
+in the new test (soft glyphs on a textured page, `metal_encoder_fastest_effort_keeps_text_on_shading`)
+the first inter frame at q 42 had a mean squared error of 1,253, against 133 at effort 1. It now
+quantizes like effort 1 (139).
+
+Apple M4 Pro, effort 2, windows full of text sliding off a 2880×1600 desktop by half pixels (a local
+clip, not in the repo). "Old content" is the share of new text blocks whose error follows an earlier frame.
+
+| q | old content on new text | MSE of text blocks | SSIMULACRA2 |
+|---|---|---|---|
+| 36 | 6.6 → 2.0 % | 35.8 → 29.6 | 59.3 → 59.2 |
+| 42 | 16.8 → 6.7 % | 89.0 → 74.7 | 35.5 → 39.5 |
+| 46 | 24.3 → 11.8 % | 155.9 → 133.2 | 18.9 → 22.0 |
+
+Encode time is unchanged (`replay --gsc-effort 2`, 150 frames from frame 150, two alternated runs, load
+4–5, median ms): movie at q 42 24.8 → 24.9, scroll-win at q 36 7.6 → 7.7. The movie is 2.8 % smaller and
+0.33 dB lower. Efforts 0 and 1 are unchanged. **Not measured:** a base M1, which uses this effort most.
+
+**Open:** at effort 2 an inter frame sometimes comes out about six times larger than in an identical run
+(24 → 150 KB), before and after this change. Neither its global-motion limits nor adding the quarter-pixel
+motion vote explains it.
+
 ### `GSC4` cleans up after motion while something else keeps moving (2026-12-31)
 
 After coarse wide motion one refine pass repairs the still part of the screen. It rides only on

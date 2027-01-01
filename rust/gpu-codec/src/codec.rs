@@ -284,7 +284,7 @@ pub struct EncoderConfig {
     /// Force high-churn non-translational 5K inter fast tier (auto-engaged on stationary full-frame grain).
     pub high_churn_fast: bool,
     /// Runtime encoder effort tier (`0` = standard defaults, `1` = fast `Sub420` + pruned splits/IBC,
-    /// `2` = fastest `Sub420` + integer MVs + fast deadzone quant + pruned `8×8`/tx/checkerboard).
+    /// `2` = fastest `Sub420` + integer MVs + pruned `8×8`/checkerboard).
     pub effort: u8,
     /// Number of encoder worker threads (`0` = auto `performance_parallelism()`, `1` = single-threaded).
     /// Encoding is 100% bit-identical across all thread counts.

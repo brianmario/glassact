@@ -1201,7 +1201,10 @@ first negotiated codec whose encoder starts; START carries its id.
   **Old detail is refused:** above `q` 39, a 32×32 motion match that a shortcut would
   take on error alone is split instead when a 16×16 quadrant has far more detail
   than the source, or old window text stays on the background it uncovered. At the
-  same steps, a smooth 16×16 block with no good match skips the 8×8 search and goes straight
+  same steps, steps between pixels that a match shows and the source doesn't (false
+  edges) add to its cost, and a smooth block left with them is coded once more in the
+  next frame if its content hasn't changed: otherwise the faint sharp lines a window's
+  edge leaves on the background would stay until a refine pass. Also at those steps, a smooth 16×16 block with no good match skips the 8×8 search and goes straight
   to the checkerboard intra pass, when the frame has no coarse layer.
   `GSCRegionEncoder` runs on all `Apple7+` Apple-silicon Macs (M1+) using strictly
   32-bit `atomic_uint` Metal atomics (including 32-bit coordinate-ordered
@@ -1308,8 +1311,8 @@ first negotiated codec whose encoder starts; START carries its id.
       in `tg_mb16_split8_ui_proxy_32` and `!dense_ui && quad_homog` on
       `hc_inter_accept` / `fast_intra_accept` without `non_bimodal_coarse` so
       equal-`qstep` Tier-1 window drags and disocclusions match Tier-0 R-D quality
-      without cliffs, while Tier 2 additionally switches to integer-pel MV search,
-      1-candidate fast RDOQ, and `DeblockOnly` postfiltering without deringing).
+      without cliffs, while Tier 2 additionally switches to integer-pel MV search
+      and `DeblockOnly` postfiltering without deringing, with Tier 1's quantization).
       Small partial UI updates (`< 8 %` changed 64×64 superblocks) and post-motion
       `isRefinePass` wakeups (across Tiers `0...2`, armed via
       `GGSC_RATE_FLAG_CLAMP_CHROMA_420` after `4:2:0`-clamped `q < 36` keyframes

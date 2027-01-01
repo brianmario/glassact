@@ -5858,6 +5858,59 @@ mod tests {
         assert_eq!(info_after.sb_changed, 0);
     }
 
+    /// At coarse steps the fastest effort once kept only the lowest frequencies of a block, which erased text
+    /// on a shaded background: it must stay close to the next effort.
+    #[test]
+    fn metal_encoder_fastest_effort_keeps_text_on_shading() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        let (w, h) = (512usize, 384usize);
+        // Soft-edged glyphs on a textured page, `shift` half pixels along.
+        let page = |shift: usize| {
+            let ink = |x2: usize, y: usize| {
+                let (cx, cy) = (x2 / 18, y / 16);
+                let (gx, gy) = (x2 % 18 / 4, y % 16 / 2);
+                let bits = (cx * 0x9E37 + cy * 0x79B9 + 0x5A7) ^ ((cx * cy) << 3);
+                usize::from(gx < 4 && gy < 6 && (bits >> ((gx + gy * 3) % 16)) & 1 == 1)
+            };
+            let mut f = vec![255u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let x2 = 2 * x + shift;
+                    let tone = 215 + (x2 * 5 + y * 7) % 23 + (x2 / 24 + y / 16) % 12;
+                    let v = tone - 45 * (ink(x2, y) + ink(x2 + 1, y));
+                    f[(y * w + x) * 4..][..3].fill(v as u8);
+                }
+            }
+            f
+        };
+        let error = |q: u8, flags: u32| {
+            let cfg = EncoderConfig {
+                q,
+                ..Default::default()
+            };
+            let mut enc = MetalEncoderSession::new_sized(cfg, w, h).unwrap();
+            let mut dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+            enc.set_rate_flags(flags);
+            let mut sse = 0u64;
+            for n in 0..4 {
+                let f = page(n * 3);
+                let bytes = enc.encode_bgra(&f, w, h, n == 0).unwrap().bytes;
+                let got = dec.decode_frame(&bytes).unwrap().to_bgra();
+                for (a, b) in got.iter().zip(&f) {
+                    sse += u64::from(a.abs_diff(*b)).pow(2);
+                }
+            }
+            sse
+        };
+        for q in [36, 42, 46] {
+            let fast = error(q, RATE_FLAG_EFFORT_FAST);
+            let fastest = error(q, RATE_FLAG_EFFORT_FAST | RATE_FLAG_EFFORT_FASTEST);
+            assert!(fastest * 2 < fast * 3, "q {q}: {fastest} against {fast}");
+        }
+    }
+
     /// A refine beside real changes: more of the frame changes than a whole refine rides on, and
     /// slices still work down the screen to every block, keep the changing part, and stop.
     #[test]
@@ -6993,6 +7046,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Faint sharp lines a moving window leaves on the background beside it: the background no longer changes once
+    /// the window has passed, so unless the encoder looks for them they stay until a refine pass.
+    #[test]
+    fn lines_left_on_uncovered_background_are_repainted_in_the_next_frames() {
+        if !MetalContext::has_capable_gpu() {
+            return;
+        }
+        let (w, h) = (2560usize, 1472usize);
+        // A soft wallpaper, and a window of text with an outline that moves left over it.
+        let wallpaper = |x: usize, y: usize| -> i32 {
+            let (fx, fy) = (x as f32 / 97.0, y as f32 / 61.0);
+            (70.0 + 24.0 * (fx + (fy * 0.7).sin()).sin() + 18.0 * (fy + fx * 0.3).cos()) as i32
+                + ((x * 7919 + y * 104_729) % 13 / 6) as i32
+        };
+        let window = |x: usize, y: usize| -> i32 {
+            let (cx, cy) = (x / 11, y / 22);
+            let hash = (cx * 7919 + cy * 104_729) % 97;
+            let (lx, ly) = (x % 11, y % 22);
+            if x < 2 || y < 2 {
+                120
+            } else if (4..17).contains(&ly) && (lx == hash % 7 || (ly == 4 + hash % 12 && lx < 8)) {
+                40
+            } else {
+                244
+            }
+        };
+        let frame = |n: usize| -> Vec<u8> {
+            let (left, top) = (1500 - n * n * 9 - n * 11, 90 + n * n * 3);
+            let mut bgra = vec![255u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let v = if (left..left + 900).contains(&x) && (top..top + 1000).contains(&y) {
+                        window(x - left, y - top)
+                    } else {
+                        wallpaper(x, y)
+                    };
+                    bgra[(y * w + x) * 4..][..3].fill(v as u8);
+                }
+            }
+            bgra
+        };
+        let step =
+            |b: &[u8], i: usize, d: usize| i32::from(b[(i + d) * 4 + 1]) - i32::from(b[i * 4 + 1]);
+        let (mut counts, mut blocks) = (Vec::new(), 0usize);
+        for effort in [0u8, 1, 2] {
+            for q in [42u8, 46] {
+                let config = EncoderConfig {
+                    q,
+                    effort,
+                    clamp_chroma_420: true,
+                    ..Default::default()
+                };
+                let mut enc = MetalEncoderSession::new_sized(config, w, h).expect("encoder");
+                let mut dec = DecoderSession::new_capped(true, w as u32, h as u32).unwrap();
+                let mut last: Option<(Vec<u8>, Vec<u8>)> = None;
+                let (mut stayed, mut still) = (0usize, 0usize);
+                for n in 0..12usize {
+                    let src = frame(n);
+                    let (bytes, _) = enc
+                        .encode_bgra_strided_borrow(&src, w * 4, w, h, n == 0)
+                        .expect("encode");
+                    let out = dec.decode_frame(bytes).expect("decode");
+                    assert_eq!(enc.recon_ycc(), out, "q {q} effort {effort} frame {n}");
+                    let out = out.to_bgra();
+                    if let Some((last_src, last_out)) = &last {
+                        // 8x8 blocks of wallpaper with several false steps that were there a frame ago too.
+                        for block in 0..(w / 8 - 1) * (h / 8 - 1) {
+                            let (x0, y0) = (block % (w / 8 - 1) * 8, block / (w / 8 - 1) * 8);
+                            let (mut smooth, mut lines) = (true, 0);
+                            for k in 0..64 {
+                                let i = (y0 + k / 8) * w + x0 + k % 8;
+                                smooth &= src[i * 4 + 1] == last_src[i * 4 + 1];
+                                for d in [1, w] {
+                                    let truth = step(&src, i, d);
+                                    smooth &= truth.abs() <= 3;
+                                    lines += usize::from(
+                                        (step(&out, i, d) - truth).abs() >= 8
+                                            && (step(last_out, i, d) - truth).abs() >= 8,
+                                    );
+                                }
+                            }
+                            still += usize::from(smooth);
+                            stayed += usize::from(smooth && lines >= 4);
+                        }
+                    }
+                    last = Some((src, out));
+                }
+                counts.push((q, effort, stayed));
+                blocks += still;
+            }
+        }
+        // The encoder's choices vary a little from run to run. Without the repaint about 1,400 blocks keep lines.
+        let total: usize = counts.iter().map(|c| c.2).sum();
+        assert!(
+            total < 450,
+            "{total} of {blocks} blocks kept false lines: (q, effort, blocks) {counts:?}"
+        );
     }
 
     #[test]
